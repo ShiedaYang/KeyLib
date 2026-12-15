@@ -6,5 +6,7 @@
 instance.lock
 browser-host.json
 hotkey.txt
+idle-minutes.txt
 *.log
 *.tmp
+browser-options.json

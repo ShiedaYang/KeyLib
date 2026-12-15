@@ -195,6 +195,13 @@ internal sealed class SoftButton : Button
         SetStyle(ControlStyles.Selectable, false);
     }
 
+    protected override void OnEnabledChanged(EventArgs args)
+    {
+        if (!Enabled) hovered = pressed = false;
+        base.OnEnabledChanged(args);
+        Invalidate();
+    }
+
     protected override void OnMouseEnter(EventArgs args)
     {
         base.OnMouseEnter(args);
@@ -232,13 +239,13 @@ internal sealed class SoftButton : Button
         graphics.Clear(parentBackground);
         bool emphasized = primary || Destructive || (!Navigation && Current);
         Color actionPressed = Destructive ? Theme.DangerPressed : Theme.AccentPressed;
-        Color background = !Enabled || glyph != null ? parentBackground : Theme.Tint;
+        Color background = glyph == null ? Theme.Tint : parentBackground;
         Color foreground = Theme.Ink;
         if (Enabled && (hovered || pressed))
             background = pressed ? Theme.Line : Theme.TintHover;
         if (Navigation)
         {
-            background = Current ? Theme.TintHover : hovered ? Theme.Tint : parentBackground;
+            background = Current ? Theme.TintHover : Enabled && hovered ? Theme.Tint : parentBackground;
             foreground = Current ? Theme.Accent : Theme.Ink;
         }
         if (emphasized && Enabled)
@@ -249,7 +256,10 @@ internal sealed class SoftButton : Button
             foreground = Color.White;
         }
         if (!Enabled)
+        {
+            if (emphasized) background = Theme.TintHover;
             foreground = Theme.Muted;
+        }
 
         using (GraphicsPath area = Theme.Rounded(new Rectangle(1, 1, Width - 2, Height - 2), 9))
         using (var fill = new SolidBrush(background))
@@ -262,16 +272,28 @@ internal sealed class SoftButton : Button
         if (glyph == null)
         {
             Rectangle textBounds = Navigation ? Rectangle.Inflate(ClientRectangle, -12, 0) : ClientRectangle;
-            if (LeadingIcon != null)
+            var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+            if (Navigation && LeadingIcon != null)
             {
-                int inset = Navigation ? 12 : 13;
-                Theme.DrawIcon(graphics, LeadingIcon, new Rectangle(inset, (Height - 16) / 2, 16, 16), foreground);
-                textBounds.X = inset + 22;
-                textBounds.Width = Width - textBounds.X - 6;
+                Theme.DrawIcon(graphics, LeadingIcon, new Rectangle(12, (Height - 16) / 2, 16, 16), foreground);
+                textBounds.X = 34;
+                textBounds.Width = Width - 40;
             }
-            TextRenderer.DrawText(graphics, Text, Font, textBounds, foreground,
-                (Navigation ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) |
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            else if (LeadingIcon != null)
+            {
+                // Center the icon and caption as one group, independent of button width.
+                flags |= TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                int icon = (int)Math.Round(16 * graphics.DpiX / 96f);
+                int gap = (int)Math.Round(3 * graphics.DpiX / 96f);
+                int caption = TextRenderer.MeasureText(graphics, Text, Font, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+                int left = Math.Max(6, (Width - icon - gap - caption) / 2);
+                Theme.DrawIcon(graphics, LeadingIcon, new Rectangle(left, (Height - icon) / 2, icon, icon), foreground);
+                textBounds.X = left + icon + gap;
+                textBounds.Width = Math.Max(0, Width - textBounds.X - 4);
+            }
+            else if (!Navigation) flags |= TextFormatFlags.HorizontalCenter;
+            TextRenderer.DrawText(graphics, Text, Font, textBounds, foreground, flags);
             return;
         }
         float x = Width / 2.0f;
@@ -292,18 +314,37 @@ internal sealed class SoftButton : Button
 internal sealed class ShortcutKeys : Control
 {
     private string[] keys = new string[0];
+    private bool recording;
+    internal bool Recording
+    {
+        get { return recording; }
+        set { recording = value; AccessibleName = value ? "按下新快捷键" : string.Join("+", keys); Invalidate(); }
+    }
 
     internal ShortcutKeys()
     {
         DoubleBuffered = true;
         Font = Theme.Key;
-        AccessibleRole = AccessibleRole.StaticText;
+        AccessibleRole = AccessibleRole.PushButton;
+        TabStop = true;
+        Cursor = Cursors.Hand;
+        SetStyle(ControlStyles.Selectable, true);
+    }
+
+    protected override void OnGotFocus(EventArgs args) { base.OnGotFocus(args); Invalidate(); }
+    protected override void OnLostFocus(EventArgs args) { base.OnLostFocus(args); Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs args) { base.OnMouseDown(args); Focus(); }
+    protected override void OnKeyDown(KeyEventArgs args)
+    {
+        if (!recording && (args.KeyCode == Keys.Space || args.KeyCode == Keys.Enter))
+        { args.SuppressKeyPress = true; OnClick(EventArgs.Empty); return; }
+        base.OnKeyDown(args);
     }
 
     internal void SetShortcut(string shortcut)
     {
-        keys = shortcut.Split('+');
-        AccessibleName = shortcut;
+        keys = shortcut.Length == 0 ? new string[0] : shortcut.Split('+');
+        AccessibleName = shortcut.Length == 0 ? "按下快捷键" : shortcut;
         Invalidate();
     }
 
@@ -311,8 +352,24 @@ internal sealed class ShortcutKeys : Control
     {
         Graphics graphics = args.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        int left = 0;
         int spacing = (int)Math.Round(9 * graphics.DpiX / 96);
+        int total = 0;
+        foreach (string key in keys) total += TextRenderer.MeasureText(graphics, key, Font).Width + spacing * 4;
+        if (recording || total - spacing > Width - 3)
+        {
+            var bounds = new Rectangle(1, 1, Width - 3, Height - 3);
+            using (var shape = Theme.Rounded(bounds, 10))
+            using (var fill = new SolidBrush(Theme.Tint))
+            using (var pen = new Pen(Theme.Accent))
+            { graphics.FillPath(fill, shape); graphics.DrawPath(pen, shape); }
+            string caption = keys.Length == 0 ? "按下快捷键，松开完成" : string.Join(" + ", keys);
+            bounds.Inflate(-6, 0);
+            TextRenderer.DrawText(graphics, caption, Theme.Body, bounds, Theme.Accent,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            return;
+        }
+        int left = 0;
         int capHeight = Height - 3;
         foreach (string key in keys)
         {
@@ -329,6 +386,9 @@ internal sealed class ShortcutKeys : Control
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             left += width + spacing;
         }
+        if (Focused && left > spacing)
+            using (var outline = Theme.Rounded(new Rectangle(0, 0, left - spacing + 1, Height - 1), 10))
+            using (var pen = new Pen(Theme.Accent)) graphics.DrawPath(pen, outline);
     }
 }
 
@@ -1024,6 +1084,20 @@ internal static class Theme
                 case "generator":
                     graphics.DrawArc(pen, 2, 2, 12, 12, 30, 290);
                     graphics.DrawLines(pen, new[] { new Point(11, 5), new Point(15, 5), new Point(15, 1) });
+                    break;
+                case "export":
+                    graphics.DrawLines(pen, new[] { new Point(2, 9), new Point(2, 14), new Point(14, 14), new Point(14, 9) });
+                    graphics.DrawLine(pen, 8, 2, 8, 10);
+                    graphics.DrawLines(pen, new[] { new Point(5, 5), new Point(8, 2), new Point(11, 5) });
+                    break;
+                case "send":
+                case "receive":
+                    graphics.DrawRectangle(pen, 1, 2, 14, 10);
+                    graphics.DrawLine(pen, 8, 12, 8, 15);
+                    graphics.DrawLine(pen, 5, 15, 11, 15);
+                    int direction = icon == "send" ? 1 : -1;
+                    graphics.DrawLine(pen, 5, 7, 11, 7);
+                    graphics.DrawLines(pen, new[] { new Point(8, 4), new Point(8 + direction * 3, 7), new Point(8, 10) });
                     break;
                 case "backup":
                     graphics.DrawLines(pen, new[] { new Point(2, 9), new Point(2, 14), new Point(14, 14), new Point(14, 9) });

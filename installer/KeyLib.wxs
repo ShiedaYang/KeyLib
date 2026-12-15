@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="KeyLib" Language="2052" Codepage="936"
+           Version="$(var.Version)" Manufacturer="KeyLib"
+           UpgradeCode="{9BC4B81B-FD05-4959-AE9B-8575B37DD360}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
+             InstallPrivileges="limited" SummaryCodepage="936" />
+    <MajorUpgrade DowngradeErrorMessage="已安装更高版本的 KeyLib。" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="KeyLib.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="KeyLib.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ShiedaYang/KeyLib" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\KeyLib\Installer"
+                      Name="InstallFolder" Type="raw" Win64="yes" />
+    </Property>
+    <Property Id="NETFRAMEWORK48">
+      <RegistrySearch Id="NetRelease" Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"
+                      Name="Release" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="KeyLib 需要 Windows x64 和 .NET Framework 4.8 或更高版本。">
+      Installed OR (VersionNT64 AND NETFRAMEWORK48 &gt;= "#528040")
+    </Condition>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="KeyLib">
+            <Component Id="App" Guid="{26ADCA1C-37B1-4EE4-9C39-9DA56F408BB5}">
+              <File Id="KeyLibExe" Source="$(var.Payload)\KeyLib.exe" />
+              <RegistryValue Root="HKCU" Key="Software\KeyLib\Installer" Name="InstallFolder"
+                             Type="string" Value="[INSTALLFOLDER]" />
+              <RegistryValue Root="HKCU" Key="Software\KeyLib\Installer" Name="Version"
+                             Type="string" Value="[ProductVersion]" KeyPath="yes" />
+              <RemoveFolder Id="AppFolder" On="uninstall" />
+              <!-- Windows Installer only removes directories when they are empty. -->
+              <RemoveFolder Id="EmptyUserPrograms" Directory="UserPrograms" On="uninstall" />
+            </Component>
+            <Component Id="Runtime" Guid="{799B2256-7262-4B03-A871-C50D0BC4FC2F}">
+              <File Id="Sodium" Source="$(var.Payload)\libsodium.dll" />
+              <File Id="SodiumLicense" Source="$(var.Payload)\libsodium-LICENSE.txt" />
+              <RegistryValue Root="HKCU" Key="Software\KeyLib\Installer" Name="Runtime"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="Docs" Guid="{7DC07277-F940-4F15-8066-A0594590B8A4}">
+              <File Id="Readme" Source="$(var.Payload)\README.md" />
+              <File Id="License" Source="$(var.Payload)\LICENSE" />
+              <RegistryValue Root="HKCU" Key="Software\KeyLib\Installer" Name="Docs"
+                             Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="KeyLibMenu" Name="KeyLib">
+          <Component Id="StartMenu" Guid="{4F156EF1-F487-484A-B736-C2F34493EBE5}">
+            <Shortcut Id="AppShortcut" Name="KeyLib" Target="[INSTALLFOLDER]KeyLib.exe" WorkingDirectory="INSTALLFOLDER"
+                      Icon="KeyLib.ico" />
+            <RemoveFolder Id="MenuFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\KeyLib\Installer" Name="StartMenu"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="KeyLib" Title="KeyLib" Level="1">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="Runtime" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Work)\License.rtf" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Work)\Dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Work)\Banner.bmp" />
+  </Product>
+</Wix>

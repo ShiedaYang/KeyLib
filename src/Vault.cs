@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.ApplicationDirectory | DllImportSearchPath.System32)]
@@ -28,6 +29,28 @@ internal static class Sodium
         randombytes_buf(result, (UIntPtr)size);
         return result;
     }
+
+    internal static void NewExchangeKeys(byte[] publicKey, byte[] secretKey)
+    {
+        if (publicKey.Length != 32 || secretKey.Length != 32 || crypto_kx_keypair(publicKey, secretKey) != 0)
+            throw new CryptographicException("无法创建临时密钥。");
+    }
+
+    internal static void Exchange(bool server, byte[] publicKey, byte[] secretKey, byte[] peer, byte[] read, byte[] write)
+    {
+        if (publicKey.Length != 32 || secretKey.Length != 32 || peer.Length != 32 || read.Length != 32 || write.Length != 32)
+            throw new CryptographicException("密钥长度无效。");
+        int result = server ? crypto_kx_server_session_keys(read, write, publicKey, secretKey, peer)
+                            : crypto_kx_client_session_keys(read, write, publicKey, secretKey, peer);
+        if (result != 0) throw new CryptographicException("无法验证设备密钥。");
+    }
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int crypto_kx_keypair([Out] byte[] pk, [Out] byte[] sk);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int crypto_kx_client_session_keys([Out] byte[] rx, [Out] byte[] tx, byte[] pk, byte[] sk, byte[] peer);
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int crypto_kx_server_session_keys([Out] byte[] rx, [Out] byte[] tx, byte[] pk, byte[] sk, byte[] peer);
 
     internal static int Uniform(int bound) { return (int)randombytes_uniform((uint)bound); }
 
@@ -109,8 +132,19 @@ public sealed class VaultEntry
     public string AppPath { get; set; }
     public string AppHash { get; set; }
     public bool DisableAppDetection { get; set; }
+    public bool MatchedByNotes { get; set; }
     public string Origin { get; set; }
     public string Notes { get; set; }
+
+    internal void SetNotes(string notes)
+    {
+        if (MatchedByNotes && notes != Notes)
+        {
+            AppPath = AppHash = null;
+            MatchedByNotes = false;
+        }
+        Notes = notes;
+    }
 
     internal VaultEntry Copy() { return (VaultEntry)MemberwiseClone(); }
     public override string ToString() { return Name ?? ""; }
@@ -139,7 +173,9 @@ public sealed class VaultEntry
     internal bool SameData(VaultEntry other)
     {
         return Name == other.Name && User == other.User && Password == other.Password &&
-            (AppPath ?? "") == (other.AppPath ?? "") && (AppHash ?? "") == (other.AppHash ?? "") &&
+            ((MatchedByNotes || string.IsNullOrEmpty(AppPath)) && (other.MatchedByNotes || string.IsNullOrEmpty(other.AppPath)) ||
+             (AppPath ?? "") == (other.AppPath ?? "") && (AppHash ?? "") == (other.AppHash ?? "") &&
+             MatchedByNotes == other.MatchedByNotes) &&
             DisableAppDetection == other.DisableAppDetection &&
             (Origin ?? "") == (other.Origin ?? "") && (Notes ?? "") == (other.Notes ?? "");
     }
@@ -190,23 +226,38 @@ internal static class VaultFormat
     {
         foreach (VaultEntry entry in entries) entry.Validate();
         byte[] plain = Encoding.UTF8.GetBytes(Json().Serialize(entries));
-        try
-        {
-            if (plain.Length > Limit - HeaderSize - Sodium.TagBytes)
-                throw new InvalidDataException("密码库达到大小上限。");
-            byte[] nonce = Sodium.Random(Sodium.NonceBytes);
-            byte[] header = Join(Magic, salt, nonce);
-            return Join(header, Sodium.Encrypt(plain, header, nonce, key));
-        }
+        try { return Seal(plain, salt, key); }
+        finally { Sodium.Clear(plain); }
+    }
+
+    private static byte[] Seal(byte[] plain, byte[] salt, byte[] key)
+    {
+        if (plain.Length > Limit - HeaderSize - Sodium.TagBytes)
+            throw new InvalidDataException("密码库达到大小上限。");
+        byte[] nonce = Sodium.Random(Sodium.NonceBytes);
+        byte[] header = Join(Magic, salt, nonce);
+        return Join(header, Sodium.Encrypt(plain, header, nonce, key));
+    }
+
+    private static byte[] Unseal(byte[] envelope, byte[] key)
+    {
+        Salt(envelope);
+        byte[] header = Slice(envelope, 0, HeaderSize);
+        byte[] nonce = Slice(envelope, HeaderSize - Sodium.NonceBytes, Sodium.NonceBytes);
+        return Sodium.Decrypt(Slice(envelope, HeaderSize, envelope.Length - HeaderSize), header, nonce, key);
+    }
+
+    // Keep the authenticated payload byte-for-byte, including fields from other versions.
+    internal static byte[] Reencrypt(byte[] envelope, byte[] key, byte[] nextSalt, byte[] nextKey)
+    {
+        byte[] plain = Unseal(envelope, key);
+        try { return Seal(plain, nextSalt, nextKey); }
         finally { Sodium.Clear(plain); }
     }
 
     internal static List<VaultEntry> Decode(byte[] envelope, byte[] key)
     {
-        Salt(envelope);
-        byte[] header = Slice(envelope, 0, HeaderSize);
-        byte[] nonce = Slice(envelope, HeaderSize - Sodium.NonceBytes, Sodium.NonceBytes);
-        byte[] plain = Sodium.Decrypt(Slice(envelope, HeaderSize, envelope.Length - HeaderSize), header, nonce, key);
+        byte[] plain = Unseal(envelope, key);
         try
         {
             var entries = Json().Deserialize<List<VaultEntry>>(Encoding.UTF8.GetString(plain));
@@ -242,7 +293,7 @@ internal static class VaultFormat
         return result;
     }
 
-    internal static void WriteAtomic(string path, byte[] bytes)
+    internal static void WriteAtomic(string path, byte[] bytes, bool allowReplace = true)
     {
         string staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -252,7 +303,7 @@ internal static class VaultFormat
                 output.Write(bytes, 0, bytes.Length);
                 output.Flush(true);
             }
-            if (File.Exists(path)) File.Replace(staging, path, null);
+            if (allowReplace && File.Exists(path)) File.Replace(staging, path, null);
             else File.Move(staging, path);
         }
         finally
@@ -265,8 +316,9 @@ internal static class VaultFormat
 internal sealed class VaultSession : IDisposable
 {
     private readonly string path;
-    private readonly byte[] salt;
+    private byte[] salt;
     private byte[] key;
+    internal bool IsOpen { get { return key != null; } }
     internal List<VaultEntry> Entries { get; private set; }
 
     private VaultSession(string path, byte[] salt, byte[] key, List<VaultEntry> entries)
@@ -277,11 +329,16 @@ internal sealed class VaultSession : IDisposable
         Entries = entries;
     }
 
+    private static void ValidateNewPassword(string password)
+    {
+        if (string.IsNullOrWhiteSpace(password) || password.Length < 12 || password.Length > 256)
+            throw new ArgumentException("主密码请输入 12 至 256 个字符，不能全为空格。");
+    }
+
     internal static VaultSession Open(string path, string password, bool create)
     {
         byte[] envelope = create ? null : VaultFormat.Read(path);
-        if (create && (password.Length < 12 || password.Length > 256))
-            throw new ArgumentException("主密码请输入 12 至 256 个字符。");
+        if (create) ValidateNewPassword(password);
         if (create && File.Exists(path)) throw new IOException("这个密码库已经存在。");
         byte[] salt = create ? Sodium.Random(16) : VaultFormat.Salt(envelope);
         byte[] key = Sodium.Derive(password, salt);
@@ -292,6 +349,40 @@ internal sealed class VaultSession : IDisposable
             return new VaultSession(path, salt, key, entries);
         }
         catch { Sodium.Clear(key); throw; }
+    }
+
+    internal async Task ChangeMasterPasswordAsync(string current, string replacement)
+    {
+        ValidateNewPassword(replacement);
+        if (string.IsNullOrEmpty(current)) throw new ArgumentException("请输入当前主密码。");
+        if (current == replacement) throw new ArgumentException("新主密码不能与当前主密码相同。");
+        if (key == null) throw new InvalidOperationException("密码库已锁定。");
+
+        // Only derivation runs off the UI thread. A lock or another change invalidates this request.
+        byte[] originalSalt = salt;
+        byte[] check = await Task.Run(() => Sodium.Derive(current, originalSalt));
+        try
+        {
+            if (key == null || salt != originalSalt) throw new InvalidOperationException("请重新解锁密码库。");
+            if (!Sodium.Equal(check, key)) throw new ArgumentException("当前主密码不正确。");
+        }
+        finally { Sodium.Clear(check); }
+
+        byte[] nextSalt = Sodium.Random(16);
+        byte[] nextKey = await Task.Run(() => Sodium.Derive(replacement, nextSalt));
+        try
+        {
+            if (key == null || salt != originalSalt) throw new InvalidOperationException("请重新解锁密码库。");
+            // Authenticate the on-disk vault before replacing it. Keep the old key until the write succeeds.
+            byte[] encrypted = VaultFormat.Reencrypt(Snapshot(), key, nextSalt, nextKey);
+            VaultFormat.WriteAtomic(path, encrypted);
+            byte[] oldKey = key;
+            salt = nextSalt;
+            key = nextKey;
+            nextKey = null;
+            Sodium.Clear(oldKey);
+        }
+        finally { Sodium.Clear(nextKey); }
     }
 
     internal void Save(VaultEntry entry)
@@ -306,6 +397,27 @@ internal sealed class VaultSession : IDisposable
     internal void Remove(string id)
     {
         Commit(Entries.Where(item => item.Id != id).Select(item => item.Copy()).ToList());
+    }
+
+    // Persist only unique note matches for a foreground executable whose
+    // fingerprint was actually read. An existing pin is never silently replaced.
+    internal bool RememberMatches(DesktopTarget target, IEnumerable<string> ids)
+    {
+        var selected = new HashSet<string>(ids);
+        if (selected.Count == 0) return false;
+        var next = Entries.Select(item => item.Copy()).ToList();
+        bool changed = false;
+        foreach (var entry in next)
+        {
+            if (!selected.Contains(entry.Id) || entry.DisableAppDetection ||
+                !string.IsNullOrEmpty(entry.AppPath) || string.IsNullOrWhiteSpace(entry.Notes)) continue;
+            entry.AppPath = target.Path;
+            entry.AppHash = target.Hash;
+            entry.MatchedByNotes = true;
+            changed = true;
+        }
+        if (changed) Commit(next);
+        return changed;
     }
 
     internal void UpdateAppHash(string path, string hash)
@@ -324,16 +436,31 @@ internal sealed class VaultSession : IDisposable
         if (changed) Commit(next);
     }
 
-    internal int Merge(List<VaultEntry> incoming)
+    // Preview and commit must count duplicates the same way, including
+    // repeated entries inside the incoming file.
+    private List<VaultEntry> MergeResult(List<VaultEntry> incoming)
     {
-        var next = Entries.Select(item => item.Copy()).ToList();
+        var next = new List<VaultEntry>(Entries);
+        var ids = new HashSet<string>(Entries.Select(entry => entry.Id), StringComparer.OrdinalIgnoreCase);
+        var groups = Entries.GroupBy(entry => entry.Name).ToDictionary(group => group.Key, group => group.ToList());
         foreach (VaultEntry item in incoming)
         {
-            if (next.Any(entry => entry.SameData(item))) continue;
+            List<VaultEntry> group;
+            if (!groups.TryGetValue(item.Name, out group)) groups[item.Name] = group = new List<VaultEntry>();
+            if (group.Any(entry => entry.SameData(item))) continue;
             var copy = item.Copy();
-            if (next.Any(entry => entry.Id == copy.Id)) copy.Id = Guid.NewGuid().ToString("N");
+            if (!ids.Add(copy.Id)) { copy.Id = Guid.NewGuid().ToString("N"); ids.Add(copy.Id); }
+            group.Add(copy);
             next.Add(copy);
         }
+        return next;
+    }
+
+    internal int CountNew(List<VaultEntry> incoming) { return MergeResult(incoming).Count - Entries.Count; }
+
+    internal int Merge(List<VaultEntry> incoming)
+    {
+        var next = MergeResult(incoming);
         int added = next.Count - Entries.Count;
         if (added != 0) Commit(next);
         return added;

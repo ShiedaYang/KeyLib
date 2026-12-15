@@ -1,9 +1,5 @@
 using System;
 using System.Drawing;
-using System.IO;
-using System.Linq;
-using System.Net;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal class VaultDialog : SoftWindow
@@ -17,6 +13,7 @@ internal class VaultDialog : SoftWindow
         var header = new Panel { Bounds = new Rectangle(1, 1, width - 2, 57), BackColor = Theme.Sidebar };
         var heading = Theme.Label(title, 24, 18, width - 95, 36, Theme.Subheading, Theme.Ink);
         header.Controls.Add(heading);
+        TextChanged += delegate { heading.Text = Text; };
         header.Controls.Add(new Panel { Bounds = new Rectangle(0, 56, header.Width, 1), BackColor = Theme.Line });
         AddEdgePanel(header);
         MakeDraggable(header);
@@ -86,7 +83,7 @@ internal sealed class AppVerificationDialog : VaultDialog
 {
     internal AppVerificationDialog(string application, string path) : base("确认应用", 498, 326)
     {
-        var explanation = Theme.Label("已识别到「" + application + "」，但程序文件与上次验证时不同。请核对安装位置后更新验证。",
+        var explanation = Theme.Label("「" + application + "」的程序文件已更改，请核对安装位置。",
             24, 70, 450, 64, Theme.Body, Theme.Ink);
         explanation.AutoEllipsis = true;
         Controls.Add(explanation);
@@ -149,7 +146,7 @@ internal sealed class GeneratorDialog : VaultDialog
         int count;
         if (!int.TryParse(length.Text, out count) || count < 12 || count > 96)
         {
-            status.Text = "密码长度请输入 12 到 96。";
+            status.Text = "密码长度为 12–96 个字符";
             length.Focus();
             length.SelectAll();
             return;
@@ -163,168 +160,5 @@ internal sealed class GeneratorDialog : VaultDialog
         Value = password.Text;
         password.Clear();
         DialogResult = DialogResult.OK;
-    }
-}
-
-internal sealed class BackupDialog : VaultDialog
-{
-    private readonly VaultSession session;
-    private readonly Label status;
-    private readonly TextBox pairing;
-    private IPAddress address;
-    private readonly SoftButton receive;
-    private readonly SoftButton send;
-    private TransferReceiver receiver;
-
-    internal BackupDialog(VaultSession session) : base("加密备份", 560, 352)
-    {
-        this.session = session;
-        Controls.Add(Theme.Label("文件备份", 24, 71, 188, 26, Theme.BodyBold, Theme.Ink));
-        Action("导出加密文件", 24, 106, 139, false, Export);
-        Action("导入并合并", 174, 106, 129, false, Import);
-        Controls.Add(Theme.Label("两台设备在同一局域网", 24, 164, 300, 26, Theme.BodyBold, Theme.Ink));
-        IPAddress[] available = TransferReceiver.Addresses().ToArray();
-        address = available.FirstOrDefault();
-        var addressMenu = new SoftMenu(156);
-        SoftButton addressChoice = null;
-        addressChoice = Action(address == null ? "无可用网卡" : address.ToString(), 24, 196, 158, false,
-            () => addressMenu.Show(addressChoice, new Point(0, addressChoice.Height)));
-        addressChoice.AccessibleName = address == null ? "无可用网卡" : "接收网卡 " + address;
-        addressChoice.LeadingIcon = "down";
-        addressChoice.Enabled = address != null;
-        addressChoice.Disposed += delegate { addressMenu.Dispose(); };
-        foreach (IPAddress candidate in available)
-        {
-            addressMenu.Add(candidate.ToString(), () =>
-            {
-                address = candidate;
-                addressChoice.Text = address.ToString();
-                addressChoice.AccessibleName = "接收网卡 " + address;
-            });
-        }
-        receive = Action("接收备份", 193, 196, 114, false, async () => await Receive());
-        receive.Enabled = address != null;
-        pairing = Field("配对码", 24, 242, 339, 60);
-        send = Action("发送备份", 378, 263, 145, true, async () => await Send());
-        status = Theme.Label("仅在发送或接收时使用网络。", 24, 309, 510, 34, Theme.Small, Theme.Muted);
-        Controls.Add(status);
-        FormClosed += delegate { if (receiver != null) receiver.Dispose(); };
-    }
-
-    private string PickPath()
-    {
-        string suggested = "KeyLib备份-" + DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + ".softvault";
-        using (var file = new BackupFilePicker(suggested, session.IsPrimaryPath))
-            return file.ShowDialog(this) == DialogResult.OK ? file.SelectedPath : null;
-    }
-
-    private void Export()
-    {
-        string path = PickPath();
-        if (path == null) return;
-        try
-        {
-            VaultFormat.WriteAtomic(path, session.Snapshot());
-            status.Text = "加密文件已保存。恢复时使用源密码库的主密码。";
-        }
-        catch (Exception error) { status.Text = error.Message; }
-    }
-
-    private async void Import()
-    {
-        string path;
-        using (var file = new BackupFilePicker())
-        {
-            if (file.ShowDialog(this) != DialogResult.OK) return;
-            path = file.SelectedPath;
-        }
-        using (var password = new BackupPasswordDialog())
-        {
-            if (password.ShowDialog(this) != DialogResult.OK) return;
-            try
-            {
-                status.Text = "正在验证备份…";
-                var entries = await Task.Run(() =>
-                {
-                    using (var backup = VaultSession.Open(path, password.Value, false))
-                        return backup.Entries.Select(item => item.Copy()).ToList();
-                });
-                if (!IsDisposed)
-                    status.Text = "已合并 " + session.Merge(entries) + " 个新条目，已有条目保留。";
-                entries.Clear();
-            }
-            catch (Exception error) { if (!IsDisposed) status.Text = error.Message; }
-        }
-    }
-
-    private async Task Receive()
-    {
-        string path = PickPath();
-        if (path == null) return;
-        try
-        {
-            receiver = new TransferReceiver(address);
-            receive.Enabled = send.Enabled = false;
-            pairing.ReadOnly = true;
-            pairing.Text = receiver.Code;
-            pairing.Focus();
-            pairing.SelectAll();
-            status.Text = "在发送设备粘贴此一次性配对码，2 分钟内有效。";
-            await receiver.Receive(path, TimeSpan.FromMinutes(2));
-            if (!IsDisposed) status.Text = "加密备份已接收。用「导入并合并」恢复。";
-        }
-        catch (Exception error) { if (!IsDisposed) status.Text = error.Message; }
-        finally
-        {
-            if (receiver != null) receiver.Dispose();
-            receiver = null;
-            if (!IsDisposed)
-            {
-                pairing.Clear();
-                pairing.ReadOnly = false;
-                receive.Enabled = address != null;
-                send.Enabled = true;
-            }
-        }
-    }
-
-    private async Task Send()
-    {
-        try
-        {
-            send.Enabled = receive.Enabled = false;
-            status.Text = "正在发送加密备份…";
-            await TransferReceiver.Send(pairing.Text, session.Snapshot());
-            if (!IsDisposed)
-            {
-                pairing.Clear();
-                status.Text = "接收设备已验证并保存加密备份。";
-            }
-        }
-        catch (Exception error) { if (!IsDisposed) status.Text = error.Message; }
-        finally
-        {
-            if (!IsDisposed)
-            {
-                send.Enabled = true;
-                receive.Enabled = address != null;
-            }
-        }
-    }
-}
-
-internal sealed class BackupPasswordDialog : VaultDialog
-{
-    internal string Value { get; private set; }
-
-    internal BackupPasswordDialog() : base("解锁加密备份", 430, 192)
-    {
-        var password = Field("源密码库主密码", 24, 64, 382, 256, true);
-        AcceptButton = Action("验证并合并", 262, 138, 144, true, () =>
-        {
-            Value = password.Text;
-            password.Clear();
-            DialogResult = DialogResult.OK;
-        });
     }
 }

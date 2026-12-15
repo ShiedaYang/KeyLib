@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
+using System.Threading.Tasks;
 
 internal sealed class PopupSession
 {
@@ -10,6 +11,11 @@ internal sealed class PopupSession
     internal readonly uint OpenedAt = unchecked((uint)Environment.TickCount);
     internal readonly AccountPopup View = new AccountPopup();
     internal bool Busy;
+    internal bool Loading;
+    internal readonly TaskCompletionSource<bool> Ready = new TaskCompletionSource<bool>();
+    internal BrowserTarget Browser;
+    internal int BrowserCheckRevision;
+    internal int BrowserInspectionFailures;
 
     internal PopupSession(IntPtr window, int token) { TargetWindow = window; Token = token; }
 }
@@ -27,6 +33,9 @@ internal sealed class AccountPopup : SoftWindow
     private int visibleRows;
     private int firstRow;
     private SoftScrollBar scrollBar;
+    private Rectangle inputAnchor;
+    private Rectangle placementArea;
+    private bool positioned;
 
     internal AccountPopup()
     {
@@ -51,23 +60,35 @@ internal sealed class AccountPopup : SoftWindow
         Controls.Add(hint);
     }
 
-    internal void Present(IntPtr target)
+    internal void Present(IntPtr target, Rectangle anchor)
     {
-        var desk = Screen.FromHandle(target).WorkingArea;
-        Point cursor = Cursor.Position;
-        // Keep room for the account list before expanding the popup.
-        Location = new Point(Math.Max(desk.Left, Math.Min(cursor.X + 12, desk.Right - Width)),
-            Math.Max(desk.Top, Math.Min(cursor.Y + 12, desk.Bottom - 385)));
+        anchor = PopupPlacement.InWindowCoordinates(Handle, anchor);
+        placementArea = anchor.IsEmpty ? Screen.FromHandle(target).WorkingArea : Screen.FromRectangle(anchor).WorkingArea;
+        // No field is available (for example, the vault is locked or the app has
+        // no editable controls): use the target window, never the mouse position.
+        Rectangle targetBounds = PopupPlacement.WindowBounds(target);
+        if (targetBounds.IsEmpty) targetBounds = placementArea;
+        inputAnchor = anchor.IsEmpty ? new Rectangle(targetBounds.Left + (targetBounds.Width - Width) / 2,
+            targetBounds.Top + targetBounds.Height / 3, 1, 1) : anchor;
+        positioned = true;
+        Reposition();
         Show();
+    }
+
+    private void Reposition()
+    {
+        if (positioned) Location = PopupPlacement.Locate(inputAnchor, Size, placementArea);
     }
 
     internal void Message(string title, string detail, string action, Action click)
     {
-        Reset(title, 102);
-        body.Controls.Add(Theme.Label(detail, 0, 0, body.Width, 39, Theme.Body, Theme.Muted));
+        bool hasDetail = !string.IsNullOrEmpty(detail);
+        int actionTop = hasDetail ? 47 : 0;
+        Reset(title, action != null ? actionTop + 35 : hasDetail ? 39 : 0);
+        if (hasDetail) body.Controls.Add(Theme.Label(detail, 0, 0, body.Width, 39, Theme.Body, Theme.Muted));
         if (action != null)
         {
-            AddButton(action, 0, 47, body.Width, true, click);
+            AddButton(action, 0, actionTop, body.Width, true, click);
             confirm = click;
         }
     }
@@ -81,7 +102,7 @@ internal sealed class AccountPopup : SoftWindow
         Reset(application, rows * 50 + (needsVerification ? 92 : 47));
         if (ordered.Count == 0)
         {
-            var empty = Theme.Label(needsVerification ? "应用校验已变化，确认后继续填写。" : "此应用还没有已保存的账号。",
+            var empty = Theme.Label(needsVerification ? "应用文件已更改，请重新确认。" : "暂无匹配账号",
                 0, 0, body.Width, 40, Theme.Body, Theme.Muted);
             body.Controls.Add(empty);
         }
@@ -157,6 +178,7 @@ internal sealed class AccountPopup : SoftWindow
         hint.Text = message;
         hint.Visible = line.Visible = !string.IsNullOrEmpty(message);
         SetContentSize(PopupWidth, body.Bottom + (hint.Visible ? 42 : 16));
+        Reposition();
     }
     internal void EnableActions(bool enabled) { body.Enabled = enabled; }
     internal void ConfirmSelection() { if (body.Enabled && confirm != null) confirm(); }
@@ -212,6 +234,7 @@ internal sealed class AccountPopup : SoftWindow
         }
         finally { ResumeLayout(true); }
         // Clear the previous view when the non-activating window changes size.
+        Reposition();
         Invalidate(true);
     }
 

@@ -1,168 +1,202 @@
 using System;
 using System.IO;
-using System.Linq;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
-internal sealed class TransferReceiver : IDisposable
+internal sealed class TransferPrompt
 {
-    private static readonly byte[] BackupAd = Encoding.ASCII.GetBytes("SoftVault LAN backup v1");
-    private static readonly byte[] ReceiptAd = Encoding.ASCII.GetBytes("SoftVault LAN receipt v1");
-    private readonly TcpListener listener;
-    private readonly byte[] key = Sodium.Random(Sodium.KeyBytes);
-    private readonly object gate = new object();
-    private TcpClient peer;
-    private bool disposed;
-    internal readonly string Code;
+    internal readonly string Peer;
+    internal readonly IPAddress Address;
+    internal readonly string Check;
+    internal TransferPrompt(string peer, IPAddress address, string check) { Peer = peer; Address = address; Check = check; }
+}
 
-    internal TransferReceiver(IPAddress address)
+internal static class Transfer
+{
+    // A fresh pair for each receive window and each outbound connection.
+    private sealed class Keys : IDisposable
     {
-        listener = new TcpListener(address, 0);
-        listener.ExclusiveAddressUse = true;
-        listener.Start(1);
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        byte[] codeData = VaultFormat.Join(address.GetAddressBytes(), new[] { (byte)(port >> 8), (byte)port }, key);
-        Code = "SV1-" + Convert.ToBase64String(codeData).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        Sodium.Clear(codeData);
+        internal readonly byte[] Public = new byte[32];
+        private readonly byte[] secret = new byte[32];
+        internal readonly byte[] Read = new byte[32], Write = new byte[32];
+        internal Keys() { Sodium.NewExchangeKeys(Public, secret); }
+        internal void Connect(bool server, byte[] peer) { Sodium.Exchange(server, Public, secret, peer, Read, Write); }
+        public void Dispose() { Sodium.Clear(secret); Sodium.Clear(Read); Sodium.Clear(Write); }
     }
 
-    internal async Task Receive(string path, TimeSpan timeout)
+    // The receiver public key is fixed by device selection. Commit to the
+    // sender key before revealing the random receiver challenge.
+    private static byte[] Hash(byte[] data)
     {
-        Task<TcpClient> accept = listener.AcceptTcpClientAsync();
-        if (await Task.WhenAny(accept, Task.Delay(timeout)).ConfigureAwait(false) != accept)
-        {
-            Dispose();
-            try { await accept.ConfigureAwait(false); } catch (SocketException) { } catch (ObjectDisposedException) { }
-            throw new TimeoutException("配对码已过期。");
-        }
-
-        using (TcpClient client = await accept.ConfigureAwait(false))
-        {
-            lock (gate)
-            {
-                if (disposed) throw new OperationCanceledException();
-                peer = client;
-                listener.Stop();
-            }
-            byte[] sessionKey;
-            lock (gate)
-            {
-                if (disposed) throw new OperationCanceledException();
-                sessionKey = (byte[])key.Clone();
-            }
-            try
-            {
-                await Task.Run(() =>
-                {
-                    using (var network = client.GetStream())
-                    using (var deadline = new System.Threading.Timer(_ => client.Close(), null, 15000, -1))
-                    {
-                        network.ReadTimeout = network.WriteTimeout = 12000;
-                        byte[] snapshot = Open(Binary.ReadFrame(network, VaultFormat.Limit + 40), sessionKey, BackupAd);
-                        VaultFormat.Salt(snapshot);
-                        byte[] digest;
-                        using (var sha = SHA256.Create()) digest = sha.ComputeHash(snapshot);
-                        lock (gate)
-                        {
-                            if (disposed) throw new OperationCanceledException();
-                            VaultFormat.WriteAtomic(path, snapshot);
-                        }
-                        Binary.WriteFrame(network, Seal(digest, sessionKey, ReceiptAd));
-                    }
-                }).ConfigureAwait(false);
-            }
-            finally
-            {
-                Sodium.Clear(sessionKey);
-                Dispose();
-            }
-        }
+        using (var sha = SHA256.Create()) return sha.ComputeHash(data);
     }
 
-    internal static async Task Send(string code, byte[] snapshot)
+    private static byte[] Tag(string purpose, byte[] challenge)
     {
-        if (code == null || !code.Trim().StartsWith("SV1-", StringComparison.Ordinal))
-            throw new FormatException("请输入接收设备显示的配对码。");
-        string body = code.Trim().Substring(4).Replace('-', '+').Replace('_', '/');
-        if (body.Length != 51) throw new FormatException("配对码长度无效。");
-        byte[] payload = Convert.FromBase64String(body + "=");
-        byte[] sessionKey = VaultFormat.Slice(payload, 6, Sodium.KeyBytes);
-        IPAddress address = new IPAddress(VaultFormat.Slice(payload, 0, 4));
-        int port = payload[4] * 256 + payload[5];
-        Sodium.Clear(payload);
-        try
-        {
-            if ((!IsPrivate(address) && !IPAddress.IsLoopback(address)) || port < 1024)
-                throw new FormatException("配对码必须指向局域网设备。");
-            using (var client = new TcpClient(AddressFamily.InterNetwork))
-            {
-                Task connect = client.ConnectAsync(address, port);
-                if (await Task.WhenAny(connect, Task.Delay(6000)).ConfigureAwait(false) != connect)
-                {
-                    client.Close();
-                    throw new TimeoutException("连接超时，请检查两台设备的网络。");
-                }
-                await connect.ConfigureAwait(false);
-                await Task.Run(() =>
-                {
-                    using (var network = client.GetStream())
-                    using (var deadline = new System.Threading.Timer(_ => client.Close(), null, 15000, -1))
-                    {
-                        network.ReadTimeout = network.WriteTimeout = 12000;
-                        Binary.WriteFrame(network, Seal(snapshot, sessionKey, BackupAd));
-                        byte[] receipt = Open(Binary.ReadFrame(network, 72), sessionKey, ReceiptAd);
-                        using (var sha = SHA256.Create())
-                            if (!Sodium.Equal(sha.ComputeHash(snapshot), receipt))
-                                throw new CryptographicException("无法确认接收设备已保存备份。");
-                    }
-                }).ConfigureAwait(false);
-            }
-        }
-        finally { Sodium.Clear(sessionKey); }
+        return VaultFormat.Join(Encoding.ASCII.GetBytes("KeyLib LAN v2 " + purpose), challenge);
     }
 
-    internal static IPAddress[] Addresses()
-    {
-        return NetworkInterface.GetAllNetworkInterfaces()
-            .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up)
-            .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
-            .Select(address => address.Address).Where(IsPrivate).Distinct().ToArray();
-    }
-
-    private static bool IsPrivate(IPAddress address)
-    {
-        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
-        byte[] octets = address.GetAddressBytes();
-        return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
-            (octets[0] == 192 && octets[1] == 168);
-    }
-
-    private static byte[] Seal(byte[] bytes, byte[] secret, byte[] ad)
+    private static void Write(Stream stream, byte[] key, byte[] challenge, string purpose, byte[] data)
     {
         byte[] nonce = Sodium.Random(Sodium.NonceBytes);
-        return VaultFormat.Join(nonce, Sodium.Encrypt(bytes, ad, nonce, secret));
+        Binary.WriteFrame(stream, VaultFormat.Join(nonce, Sodium.Encrypt(data, Tag(purpose, challenge), nonce, key)));
     }
 
-    private static byte[] Open(byte[] packet, byte[] secret, byte[] ad)
+    private static byte[] Read(Stream stream, byte[] key, byte[] challenge, string purpose, int max)
     {
-        if (packet.Length < Sodium.NonceBytes + Sodium.TagBytes) throw new InvalidDataException("备份包不完整。");
+        byte[] packet = Binary.ReadFrame(stream, max + Sodium.NonceBytes + Sodium.TagBytes);
+        if (packet.Length < Sodium.NonceBytes + Sodium.TagBytes) throw new InvalidDataException();
         return Sodium.Decrypt(VaultFormat.Slice(packet, Sodium.NonceBytes, packet.Length - Sodium.NonceBytes),
-            ad, VaultFormat.Slice(packet, 0, Sodium.NonceBytes), secret);
+            Tag(purpose, challenge), VaultFormat.Slice(packet, 0, Sodium.NonceBytes), key);
     }
 
-    public void Dispose()
+    private static void Approve(TcpClient client, Keys keys, byte[] challenge, bool receiving, string expectedName,
+        Func<TransferPrompt, Task<bool>> confirm, CancellationToken cancel)
     {
-        lock (gate)
+        var stream = client.GetStream();
+        Write(stream, keys.Write, challenge, "name", Encoding.UTF8.GetBytes(Environment.MachineName));
+        string peer = LanDevice.NameOf(Read(stream, keys.Read, challenge, "name", 128));
+        if (peer == null || (!receiving && peer != expectedName)) throw new InvalidDataException("设备身份已变化。");
+        string number;
+        using (var hmac = new HMACSHA256(receiving ? keys.Read : keys.Write))
         {
-            if (disposed) return;
-            disposed = true;
-            listener.Stop();
-            if (peer != null) peer.Close();
-            Sodium.Clear(key);
+            byte[] digest = hmac.ComputeHash(Tag("compare", challenge));
+            number = (BitConverter.ToUInt32(digest, 0) % 1000000).ToString("D6");
+        }
+        cancel.ThrowIfCancellationRequested();
+        var prompt = new TransferPrompt(peer, ((IPEndPoint)client.Client.RemoteEndPoint).Address, number);
+        Task<bool> choice = confirm(prompt);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!choice.Wait(100, cancel))
+        {
+            if (clock.Elapsed > TimeSpan.FromMinutes(2)) throw new TimeoutException();
+            if (client.Client.Poll(0, SelectMode.SelectRead) && client.Available == 0) throw new EndOfStreamException();
+        }
+        if (!choice.Result) throw new OperationCanceledException();
+        cancel.ThrowIfCancellationRequested();
+        Write(stream, keys.Write, challenge, "accept", new byte[] { 1 });
+        stream.ReadTimeout = 120000;
+        var answer = Read(stream, keys.Read, challenge, "accept", 1);
+        if (answer.Length != 1 || answer[0] != 1) throw new InvalidDataException();
+        stream.ReadTimeout = 15000;
+        cancel.ThrowIfCancellationRequested();
+    }
+
+    internal static async Task Send(LanDiscovery lan, LanDevice device, byte[] snapshot,
+        Func<TransferPrompt, Task<bool>> confirm, CancellationToken cancel, Action approved = null)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!lan.Allows(device.EndPoint.Address)) throw new InvalidDataException("设备不在当前局域网。");
+        using (var client = new TcpClient(AddressFamily.InterNetwork))
+        using (cancel.Register(client.Close))
+        {
+            var connect = client.ConnectAsync(device.EndPoint.Address, device.EndPoint.Port);
+            if (await Task.WhenAny(connect, Task.Delay(6000, cancel)).ConfigureAwait(false) != connect)
+            {
+                client.Close();
+                cancel.ThrowIfCancellationRequested();
+                throw new TimeoutException();
+            }
+            await connect.ConfigureAwait(false);
+            await Task.Run(() =>
+            {
+                using (var keys = new Keys())
+                using (var stream = client.GetStream())
+                using (var deadline = new Timer(_ => client.Close(), null, 150000, -1))
+                {
+                    stream.ReadTimeout = stream.WriteTimeout = 10000;
+                    keys.Connect(false, device.PublicKey);
+                    Binary.WriteFrame(stream, Hash(keys.Public));
+                    byte[] challenge = Binary.ReadFrame(stream, 32);
+                    if (challenge.Length != 32) throw new InvalidDataException();
+                    Binary.WriteFrame(stream, keys.Public);
+                    Approve(client, keys, challenge, false, device.Name, confirm, cancel);
+                    if (approved != null) approved();
+                    Write(stream, keys.Write, challenge, "backup", snapshot);
+                    var receipt = Read(stream, keys.Read, challenge, "receipt", 32);
+                    if (!Sodium.Equal(Hash(snapshot), receipt)) throw new CryptographicException("备份回执无效。");
+                }
+            }, cancel).ConfigureAwait(false);
+        }
+    }
+
+    private static void ObserveShutdown(Task responder)
+    {
+        responder.ContinueWith(task => task.Exception.Handle(error => true),
+            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+    }
+
+    internal static async Task Receive(LanDiscovery lan, string path, Func<TransferPrompt, Task<bool>> confirm,
+        CancellationToken cancel, bool replace = false, Action approved = null)
+    {
+        cancel.ThrowIfCancellationRequested();
+        var listener = new TcpListener(lan.BindAddress, 0) { ExclusiveAddressUse = true };
+        using (var keys = new Keys())
+        using (var discovery = lan.OpenResponder())
+        {
+            listener.Start(1);
+            try
+            {
+                using (cancel.Register(listener.Stop))
+                using (cancel.Register(discovery.Close))
+                {
+                    var replies = lan.Respond(discovery, ((IPEndPoint)listener.LocalEndpoint).Port, keys.Public);
+                    TcpClient client;
+                    try
+                    {
+                        while (true)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            var accept = listener.AcceptTcpClientAsync();
+                            if (await Task.WhenAny(accept, replies).ConfigureAwait(false) == replies)
+                                await replies.ConfigureAwait(false);
+                            client = await accept.ConfigureAwait(false);
+                            if (lan.Allows(((IPEndPoint)client.Client.RemoteEndPoint).Address)) break;
+                            client.Close();
+                        }
+                    }
+                    finally
+                    {
+                        listener.Stop();
+                        discovery.Close();
+                        // Closing a pending UDP read faults its task after TCP takes over.
+                        ObserveShutdown(replies);
+                    }
+                    using (client)
+                    using (cancel.Register(client.Close))
+                    {
+                        await Task.Run(() =>
+                        {
+                            using (var stream = client.GetStream())
+                            using (var deadline = new Timer(_ => client.Close(), null, 150000, -1))
+                            {
+                                stream.ReadTimeout = stream.WriteTimeout = 10000;
+                                byte[] commitment = Binary.ReadFrame(stream, 32);
+                                byte[] challenge = Sodium.Random(32);
+                                Binary.WriteFrame(stream, challenge);
+                                byte[] sender = Binary.ReadFrame(stream, 32);
+                                if (!Sodium.Equal(commitment, Hash(sender))) throw new InvalidDataException();
+                                keys.Connect(true, sender);
+                                Approve(client, keys, challenge, true, null, confirm, cancel);
+                                if (approved != null) approved();
+                                byte[] snapshot = Read(stream, keys.Read, challenge, "backup", VaultFormat.Limit);
+                                VaultFormat.Salt(snapshot);
+                                cancel.ThrowIfCancellationRequested();
+                                VaultFormat.WriteAtomic(path, snapshot, replace);
+                                // The file exists even if the sender disconnects during the acknowledgement.
+                                try { Write(stream, keys.Write, challenge, "receipt", Hash(snapshot)); }
+                                catch (IOException) { }
+                                catch (ObjectDisposedException) { }
+                            }
+                        }, cancel).ConfigureAwait(false);
+                    }
+                }
+            }
+            finally { listener.Stop(); }
         }
     }
 }

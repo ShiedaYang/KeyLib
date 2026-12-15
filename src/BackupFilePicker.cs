@@ -19,11 +19,12 @@ internal sealed class BackupFilePicker : VaultDialog
     private readonly SoftButton newFolder;
     private string folder;
     private int browseRequest;
+    private bool loading = true;
 
     internal string SelectedPath { get; private set; }
 
-    internal BackupFilePicker(string suggestedName = null, Func<string, bool> protectedPath = null)
-        : base(suggestedName == null ? "打开加密备份" : "保存加密备份", 612, 523)
+    internal BackupFilePicker(string suggestedName = null, Func<string, bool> protectedPath = null, string initialFolder = null)
+        : base(suggestedName == null ? "选择备份文件" : "选择保存位置", 612, 523)
     {
         save = suggestedName != null;
         this.protectedPath = protectedPath;
@@ -32,6 +33,8 @@ internal sealed class BackupFilePicker : VaultDialog
         Action("前往", 502, 91, 86, false, GoToLocation);
         Action("磁盘", 24, 139, 67, false, () => Browse(null));
         up = Action("上一级", 99, 139, 82, false, GoUp);
+        Action("桌面", 189, 139, 72, false, () => Browse(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)));
+        Action("文档", 269, 139, 72, false, () => Browse(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)));
         if (save)
             newFolder = Action("新建文件夹", 470, 139, 118, false, CreateFolder);
 
@@ -52,18 +55,28 @@ internal sealed class BackupFilePicker : VaultDialog
         {
             var selected = files.SelectedItem as FileRow;
             if (selected != null && !selected.Directory) fileName.Text = selected.Name;
+            UpdateSelection();
         };
         files.DoubleClick += delegate { ChooseRow(); };
 
         fileName = Field("文件名", 24, 383, 564, 2048, value: suggestedName);
-        status = Theme.Label("", 24, 459, 344, 43, Theme.Small, Theme.Muted);
+        status = Theme.Label("", 24, 459, 344, 43, Theme.Body, Theme.Muted);
         Controls.Add(status);
         CancelButton = Action("取消", 387, 463, 85, false, () => DialogResult = DialogResult.Cancel);
-        accept = Action(save ? "保存备份" : "打开备份", 482, 463, 106, true, ConfirmPath);
+        accept = Action(save ? "选定位置" : "选定文件", 482, 463, 106, true, ConfirmPath);
+        accept.Enabled = false;
+        fileName.TextChanged += delegate { UpdateSelection(); };
+        fileName.Enter += delegate
+        {
+            var row = files.SelectedItem as FileRow;
+            if (row != null && row.Directory) files.ClearSelected();
+        };
         AcceptButton = accept;
         Shown += delegate
         {
-            string start = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            string start = initialFolder;
+            if (string.IsNullOrEmpty(start) || !Directory.Exists(start))
+                start = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             if (string.IsNullOrEmpty(start) || !Directory.Exists(start))
                 start = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             Browse(start.Length > 0 && Directory.Exists(start) ? start : null);
@@ -75,6 +88,14 @@ internal sealed class BackupFilePicker : VaultDialog
         if (keyData == Keys.Enter && location.Focused) { GoToLocation(); return true; }
         if (keyData == Keys.Enter && files.Focused) { ChooseRow(); return true; }
         return base.ProcessCmdKey(ref message, keyData);
+    }
+
+    private void UpdateSelection()
+    {
+        var selected = files.SelectedItem as FileRow;
+        bool openFolder = selected != null && selected.Directory;
+        accept.Text = accept.AccessibleName = openFolder ? "打开文件夹" : (save ? "选定位置" : "选定文件");
+        accept.Enabled = !loading && (openFolder || !string.IsNullOrWhiteSpace(fileName.Text));
     }
 
     private void GoToLocation()
@@ -94,6 +115,7 @@ internal sealed class BackupFilePicker : VaultDialog
     private async void Browse(string target)
     {
         int request = ++browseRequest;
+        loading = true;
         accept.Enabled = false;
         status.Text = "正在读取文件夹…";
         try
@@ -112,7 +134,7 @@ internal sealed class BackupFilePicker : VaultDialog
             finally { files.EndUpdate(); }
             fileRows.UpdateScroll();
             if (!save) fileName.Clear();
-            status.Text = result.Length > 0 ? "" : "此文件夹内没有加密备份。";
+            status.Text = save || result.Length > 0 ? "" : "此文件夹中无备份";
         }
         catch (Exception error)
         {
@@ -128,7 +150,8 @@ internal sealed class BackupFilePicker : VaultDialog
             {
                 up.Enabled = folder != null;
                 if (newFolder != null) newFolder.Enabled = folder != null;
-                accept.Enabled = true;
+                loading = false;
+                UpdateSelection();
             }
         }
     }
@@ -157,7 +180,7 @@ internal sealed class BackupFilePicker : VaultDialog
 
     private void CreateFolder()
     {
-        if (folder == null || !accept.Enabled) return;
+        if (folder == null || loading) return;
         try
         {
             using (var dialog = new FolderNameDialog())
@@ -175,12 +198,12 @@ internal sealed class BackupFilePicker : VaultDialog
     {
         try
         {
+            var selected = files.SelectedItem as FileRow;
+            if (selected != null && selected.Directory) { Browse(selected.Path); return; }
             string typed = fileName.Text.Trim().Trim('"');
             if (typed.Length == 0)
             {
-                var selected = files.SelectedItem as FileRow;
-                if (selected != null && selected.Directory) Browse(selected.Path);
-                else status.Text = "请选择文件或输入文件名。";
+                status.Text = "请选择文件或输入文件名。";
                 return;
             }
             if (!Path.IsPathRooted(typed) && folder == null)
@@ -195,7 +218,7 @@ internal sealed class BackupFilePicker : VaultDialog
                 status.Text = "文件名中含有无效字符。";
                 return;
             }
-            if (save && !Path.HasExtension(path)) path += ".softvault";
+            if (save && !path.EndsWith(".softvault", StringComparison.OrdinalIgnoreCase)) path += ".softvault";
             if (save && !Directory.Exists(Path.GetDirectoryName(path)))
             {
                 status.Text = "请选择一个存在的文件夹。";
@@ -211,8 +234,6 @@ internal sealed class BackupFilePicker : VaultDialog
                 status.Text = "请选择其他位置，保留正在使用的密码库。";
                 return;
             }
-            if (save && File.Exists(path) && !ConfirmDialog.Ask(this, "替换已有备份",
-                "「" + Path.GetFileName(path) + "」已存在。是否替换这个文件？")) return;
             SelectedPath = path;
             DialogResult = DialogResult.OK;
         }
@@ -231,7 +252,6 @@ internal sealed class BackupFilePicker : VaultDialog
         TextRenderer.DrawText(args.Graphics, row.Name, Theme.Body,
             new Rectangle(args.Bounds.Left + 39, args.Bounds.Top, args.Bounds.Width - 47, args.Bounds.Height), Theme.Ink,
             TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        if ((args.State & DrawItemState.Focus) != 0) args.DrawFocusRectangle();
     }
 
     private sealed class FileRow
@@ -257,7 +277,7 @@ internal sealed class BackupFilePicker : VaultDialog
         internal FolderNameDialog() : base("新建文件夹", 398, 211)
         {
             var name = Field("文件夹名称", 24, 66, 350, 255);
-            var error = Theme.Label("", 24, 123, 350, 25, Theme.Small, Theme.Muted);
+            var error = Theme.Label("", 24, 123, 350, 25, Theme.Body, Theme.Muted);
             Controls.Add(error);
             AcceptButton = Action("新建", 270, 153, 104, true, () =>
             {

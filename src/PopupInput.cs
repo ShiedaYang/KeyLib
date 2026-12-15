@@ -96,7 +96,7 @@ internal sealed class PopupInput : IDisposable
             return (IntPtr)1;
         }
 
-        if (panel == IntPtr.Zero || target != Native.GetForegroundWindow() || input != 0x100 ||
+        if (panel == IntPtr.Zero || target != Native.ForegroundRoot() || input != 0x100 ||
             ((action == Previous || action == Next) && !ArrowSelection) ||
             GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x10) < 0 || GetAsyncKeyState(0x12) < 0 ||
             GetAsyncKeyState(0x5b) < 0 || GetAsyncKeyState(0x5c) < 0)

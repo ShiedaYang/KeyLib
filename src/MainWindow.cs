@@ -11,20 +11,27 @@ using Microsoft.Win32;
 
 internal sealed class MainWindow : SoftWindow, IMessageFilter
 {
-    internal const string Shortcut = "Alt+C";
-    private const int HotkeyId = 301;
+    internal string Shortcut { get { return shortcut.Display; } }
+    private int hotkeyId = 301;
+    private readonly Timer chordTimer = new Timer { Interval = 15 };
+    private ChordState chord = new ChordState();
+    private static readonly Func<Keys, bool> IsDown = Native.IsDown;
+    private readonly string hotkeyPath;
+    private Hotkey shortcut;
+    private SettingsDialog settingsDialog;
     private const int WindowWidth = 1080;
     private const int WindowHeight = 640;
     private const int RailWidth = 174;
     private const int PageInset = 22;
     private readonly string vaultPath;
-    private readonly string bridgePath;
+    private bool browserPopupChecking;
+    private DateTime nextBrowserPopupCheck;
     private readonly FocusPanel content;
     private readonly Label status;
-    private readonly Label activeShortcut;
+    private Label unlockStatus;
+    private DateTime clearStatusAt;
+    private readonly IdleLockSetting idleLock;
     private readonly Panel brandHeader;
-    private readonly Panel railFooter;
-    private readonly Panel footerLine;
     private readonly Label viewTitle;
     private readonly SoftButton addAccount;
     private readonly Icon brandIcon;
@@ -35,10 +42,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     private readonly Native.ForegroundCallback foregroundCallback;
     private IntPtr hook;
     private VaultSession vault;
-    private BrowserBridge bridge;
-    private bool desktopHotkey;
-    private bool browserForeground;
-    private IntPtr routedWindow;
+    private bool hotkeyRegistered;
     private DateTime retryHotkeyAt;
     private int serial;
     private bool closed;
@@ -48,10 +52,12 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     private int popupSerial;
     private AppCatalog catalog = AppCatalog.Empty;
     private Task<AppCatalog> pendingCatalog;
+    private bool needsCatalog;
     private DateTime catalogReadAt;
     private readonly Dictionary<string, InstalledApp> autoLinks = new Dictionary<string, InstalledApp>();
     private readonly AppIconCache appIcons = new AppIconCache();
     private readonly Dictionary<string, string> autoFingerprints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private readonly ApplicationIdentityCache identities = new ApplicationIdentityCache();
     private readonly Dictionary<uint, long> shownProcesses = new Dictionary<uint, long>();
     private IntPtr observedForeground;
     private DateTime checkForegroundAt;
@@ -76,7 +82,9 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     internal MainWindow(string directory)
     {
         vaultPath = Path.Combine(directory, "vault.softvault");
-        bridgePath = Path.Combine(directory, "browser-host.json");
+        hotkeyPath = Path.Combine(directory, "hotkey.txt");
+        shortcut = Hotkey.Load(hotkeyPath);
+        idleLock = new IdleLockSetting(directory);
         SetContentSize(WindowWidth, WindowHeight);
         StartPosition = FormStartPosition.CenterScreen;
         Text = "KeyLib · 本地密码库";
@@ -85,7 +93,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         Icon = brandIcon;
         trayMenu = new SoftMenu();
         trayMenu.Add("打开 KeyLib", ShowMain);
-        trayMenu.Add("锁定密码库", () => Lock("密码库已锁定。"));
+        trayMenu.Add("锁定密码库", () => Lock(""));
         trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Add("退出 KeyLib", ExitApplication);
         trayIcon = new NotifyIcon { Icon = trayBrandIcon, Text = "KeyLib", ContextMenuStrip = trayMenu, Visible = true };
@@ -101,9 +109,15 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         brandHeader.Controls.Add(mark);
         brandHeader.Controls.Add(heading);
         header.Controls.Add(brandHeader);
-        viewTitle = Theme.Label("", RailWidth + PageInset, 13, 440, 48, Theme.Heading, Theme.Ink);
+        viewTitle = Theme.Label("", RailWidth + PageInset, 13, 160, 48, Theme.Heading, Theme.Ink);
         header.Controls.Add(viewTitle);
-        addAccount = AddAction(header, "新建账号", 863, 18, 119, true, () => Edit(null, null, null));
+        status = Theme.Label("", viewTitle.Right, 18, 485, 35, Theme.Body, Theme.Muted);
+        status.TextAlign = ContentAlignment.MiddleRight;
+        status.AutoEllipsis = true;
+        header.Controls.Add(status);
+        MakeDraggable(status);
+        addAccount = AddAction(header, "新建账号", 889, 21, 93, true, () => Edit(null, null, null));
+        addAccount.Height = 29;
         addAccount.LeadingIcon = "plus";
         MakeDraggable(header);
         MakeDraggable(brandHeader);
@@ -111,33 +125,27 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         MakeDraggable(heading);
         MakeDraggable(viewTitle);
         AddWindowButtons(true, parent: header);
-        activeShortcut = Theme.Label("快捷键  " + Shortcut, 645, 18, 201, 35, Theme.Small, Theme.Muted);
-        activeShortcut.TextAlign = ContentAlignment.MiddleRight;
-        header.Controls.Add(activeShortcut);
-        MakeDraggable(activeShortcut);
         AddEdgePanel(header);
         Controls.Add(new Panel { Bounds = new Rectangle(1, 72, WindowWidth - 2, 1), BackColor = Theme.Line });
-        content = new FocusPanel { Bounds = new Rectangle(1, 73, WindowWidth - 2, 527) };
-        Controls.Add(content);
-        railFooter = new Panel { Bounds = new Rectangle(1, 600, RailWidth, 39), BackColor = Theme.Sidebar };
-        railFooter.Controls.Add(new Panel { Bounds = new Rectangle(RailWidth - 1, 0, 1, railFooter.Height), BackColor = Theme.Line });
-        railFooter.Controls.Add(new Panel { Bounds = new Rectangle(14, 1, RailWidth - 28, 1), BackColor = Theme.Line });
-        var lockVault = NavigationButton(railFooter, "锁定密码库", "lock", 3, () => Lock("密码库已锁定。"));
-        lockVault.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-        AddEdgePanel(railFooter);
-        footerLine = new Panel { Bounds = new Rectangle(RailWidth + PageInset, 601, WindowWidth - RailWidth - 2 * PageInset, 1), BackColor = Theme.Line };
-        Controls.Add(footerLine);
-        status = Theme.Label("", RailWidth + PageInset, 607, WindowWidth - RailWidth - 2 * PageInset, 25, Theme.Small, Theme.Muted);
-        Controls.Add(status);
+        content = new FocusPanel { Bounds = new Rectangle(1, 73, WindowWidth - 2, WindowHeight - 74) };
+        AddEdgePanel(content);
+        chordTimer.Tick += delegate
+        {
+            if (closed || shortcut.NativeBinding || !chord.Pressed(shortcut, IsDown)) return;
+            if (settingsDialog == null && !EditingText() && (popup == null || !popup.Busy)) TogglePopup();
+        };
         idle = new Timer { Interval = 100 };
         idle.Tick += delegate
         {
-            if (popup != null && Native.GetForegroundWindow() != popup.TargetWindow) CancelPopup();
-            RouteShortcut(false);
-            if (vault != null && IdleMilliseconds() >= 5 * 60 * 1000) Lock("电脑闲置 5 分钟，密码库已锁定。");
+            if (status.Text.Length > 0 && DateTime.UtcNow >= clearStatusAt) status.Text = "";
+            if (popup != null && Native.ForegroundRoot() != popup.TargetWindow) CancelPopup();
+            EnsureShortcut(false);
+            if (vault != null && idleLock.Expired(IdleMilliseconds()))
+                Lock("闲置 " + idleLock.Minutes + " 分钟，已锁定");
+            CheckBrowserPopup();
             ObserveForeground();
             TryAutoPopup();
-            if (vault != null && pendingCatalog == null && DateTime.UtcNow - catalogReadAt > TimeSpan.FromMinutes(2))
+            if (vault != null && needsCatalog && pendingCatalog == null && DateTime.UtcNow - catalogReadAt > TimeSpan.FromMinutes(2))
                 LoadCatalogInBackground();
         };
         foregroundCallback = ForegroundChanged;
@@ -158,10 +166,9 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             trayIcon.Visible = false;
             Lock("");
             if (popupInput != null) popupInput.Dispose();
-            if (bridge != null) bridge.Dispose();
-            bridge = null;
             if (hook != IntPtr.Zero) Native.UnhookWinEvent(hook);
-            if (desktopHotkey) Native.UnregisterHotKey(Handle, HotkeyId);
+            chordTimer.Stop();
+            if (hotkeyRegistered && shortcut.NativeBinding) Native.UnregisterHotKey(Handle, hotkeyId);
             idle.Stop();
             idle.Dispose();
             SystemEvents.SessionSwitch -= SessionSwitched;
@@ -178,13 +185,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         idle.Start();
         SystemEvents.SessionSwitch += SessionSwitched;
         SystemEvents.PowerModeChanged += PowerChanged;
-        if (File.Exists(bridgePath))
-        {
-            try { BrowserBridge.Register(bridgePath, Application.ExecutablePath); StartBridge(); }
-            catch (Exception error) { Status(error.Message); }
-        }
-        RouteShortcut(true);
-        LoadCatalogInBackground();
+        EnsureShortcut(true);
     }
 
     private void ExitApplication()
@@ -198,6 +199,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         bool releaseTray = disposing && !IsDisposed;
         if (releaseTray && trayIcon != null)
         {
+            chordTimer.Dispose();
             Application.RemoveMessageFilter(this);
             trayIcon.Visible = false;
             trayIcon.Dispose();
@@ -209,53 +211,59 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         if (releaseTray) appIcons.Clear();
     }
 
-    private void QueueLock(string reason)
+    private void QueueLock()
     {
         if (!closed && IsHandleCreated)
         {
-            try { BeginInvoke(new Action(() => Lock(reason))); }
+            try { BeginInvoke(new Action(() => Lock(""))); }
             catch (InvalidOperationException) { }
         }
     }
 
     private void SessionSwitched(object sender, SessionSwitchEventArgs args)
     {
-        if (args.Reason == SessionSwitchReason.SessionLock) QueueLock("Windows 锁屏，密码库已锁定。");
+        if (args.Reason == SessionSwitchReason.SessionLock) QueueLock();
     }
 
     private void PowerChanged(object sender, PowerModeChangedEventArgs args)
     {
-        if (args.Mode == PowerModes.Suspend) QueueLock("系统休眠，密码库已锁定。");
+        if (args.Mode == PowerModes.Suspend) QueueLock();
     }
 
-    private void RouteShortcut(bool force)
+    private static bool EditingText()
+    {
+        var form = Form.ActiveForm;
+        return form != null && form.ActiveControl is TextBoxBase;
+    }
+
+    private void EnsureShortcut(bool force)
     {
         if (closed || !IsHandleCreated) return;
-        IntPtr foreground = Native.GetForegroundWindow();
-        if (force || routedWindow != foreground)
+        // Never take a character out of the master password or account editor.
+        // The filler also needs Ctrl+A and Tab for field navigation.
+        if (shortcut.NativeBinding && ((shortcut.TypingKey && EditingText()) ||
+            (popup != null && popup.Busy && (shortcut.Key == Keys.Tab || shortcut.Display == "Ctrl+A"))))
         {
-            routedWindow = foreground;
-            browserForeground = bridge != null && DesktopTarget.IsExtensionBrowser(DesktopTarget.ForegroundName(foreground));
-        }
-        if (browserForeground)
-        {
-            if (desktopHotkey) desktopHotkey = !Native.UnregisterHotKey(Handle, HotkeyId);
-            activeShortcut.Text = "快捷键  " + Shortcut;
+            if (hotkeyRegistered) Native.UnregisterHotKey(Handle, hotkeyId);
+            hotkeyRegistered = false;
+            retryHotkeyAt = DateTime.MinValue;
             return;
         }
-        if (desktopHotkey || (!force && DateTime.UtcNow < retryHotkeyAt)) return;
-        const int altNoRepeat = 0x4001;
-        desktopHotkey = Native.RegisterHotKey(Handle, HotkeyId, altNoRepeat, 'C');
+        if (hotkeyRegistered || (!force && DateTime.UtcNow < retryHotkeyAt)) return;
+        chordTimer.Enabled = !shortcut.NativeBinding;
+        hotkeyRegistered = !shortcut.NativeBinding ||
+            Native.RegisterHotKey(Handle, hotkeyId, shortcut.NativeModifiers, (int)shortcut.Key);
         retryHotkeyAt = DateTime.UtcNow.AddSeconds(2);
-        activeShortcut.Text = "快捷键  " + Shortcut + (desktopHotkey ? "" : "（被占用）");
+        if (settingsDialog != null) settingsDialog.SetShortcutUnavailable(!hotkeyRegistered);
     }
 
     protected override void WndProc(ref Message message)
     {
-        if (message.Msg == 0x0312 && message.WParam.ToInt32() == HotkeyId)
+        if (message.Msg == 0x0312 && shortcut.NativeBinding && hotkeyRegistered && message.WParam.ToInt32() == hotkeyId)
         {
-            RouteShortcut(false);
-            if (!browserForeground) TogglePopup();
+            EnsureShortcut(false);
+            if (settingsDialog != null) settingsDialog.AcceptCurrentShortcut();
+            else if (popup == null || !popup.Busy) TogglePopup();
         }
         else if (message.Msg == PopupInput.MessageId && popupInput != null)
         {
@@ -263,7 +271,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             if (!popupInput.IsReleasedMessage(action) && popup != null && popup.Token == message.LParam.ToInt32())
             {
                 if (action == PopupInput.Cancel) CancelPopup();
-                else if (!popup.Busy && Native.GetForegroundWindow() == popup.TargetWindow)
+                else if (!popup.Busy && Native.ForegroundRoot() == popup.TargetWindow)
                 {
                     if (action == PopupInput.Confirm) popup.View.ConfirmSelection();
                     else if (action == PopupInput.Previous) popup.View.MoveSelection(-1);
@@ -331,24 +339,25 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     private void RenderLocked()
     {
         ClearContent();
-        brandHeader.Visible = railFooter.Visible = addAccount.Visible = footerLine.Visible = false;
+        brandHeader.Visible = addAccount.Visible = false;
         viewTitle.Text = "";
         content.BackColor = Theme.Sidebar;
-        status.TextAlign = ContentAlignment.MiddleCenter;
+        status.Text = "";
         bool create = !File.Exists(vaultPath);
         var logo = new BrandMark { Bounds = new Rectangle((WindowWidth - 52) / 2, 44, 52, 52) };
         var name = Theme.Label("KeyLib", (WindowWidth - 240) / 2, 94, 240, 40, Theme.Heading, Theme.Ink);
         name.TextAlign = ContentAlignment.MiddleCenter;
         content.Controls.Add(logo);
         content.Controls.Add(name);
-        var form = Theme.FramedPanel(new Rectangle((WindowWidth - 416) / 2, 155, 416, create ? 319 : 247), Theme.Surface);
+        var form = Theme.FramedPanel(new Rectangle((WindowWidth - 416) / 2, 155, 416, create ? 283 : 211), Theme.Surface);
         content.Controls.Add(form);
-        form.Controls.Add(Theme.Label(create ? "创建本地密码库" : "解锁密码库", 28, 18, 360, 36, Theme.Subheading, Theme.Ink));
-        form.Controls.Add(Theme.Label(create ? "设置至少 12 个字符的主密码。请妥善保管它。" :
-            "输入主密码，查看已加密的账号。", 28, 57, 360, 28, Theme.Body, Theme.Muted));
-        var first = AddInput(form, "主密码", 28, 96, 360, 256, true);
-        TextBox confirmation = create ? AddInput(form, "确认主密码", 28, 168, 360, 256, true) : null;
-        var unlock = AddAction(form, create ? "创建密码库" : "解锁", 28, create ? 252 : 180, 360, true, async () =>
+        form.Controls.Add(Theme.Label(create ? "创建密码库" : "解锁密码库", 28, 18, 360, 36, Theme.Subheading, Theme.Ink));
+        unlockStatus = Theme.Label("", 24, form.Bottom + 8, content.Width - 48, 36, Theme.Body, Theme.Muted);
+        unlockStatus.TextAlign = ContentAlignment.MiddleCenter;
+        content.Controls.Add(unlockStatus);
+        var first = AddInput(form, create ? "主密码（12–256 个字符）" : "主密码", 28, 60, 360, 256, true);
+        TextBox confirmation = create ? AddInput(form, "确认主密码", 28, 132, 360, 256, true) : null;
+        var unlock = AddAction(form, create ? "创建" : "解锁", 28, create ? 216 : 144, 360, true, async () =>
         {
             if (first.Text.Length == 0) { Status("请输入主密码。"); return; }
             if (confirmation != null && first.Text != confirmation.Text) { Status("两次主密码不一致。"); return; }
@@ -367,7 +376,6 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
                 vault = opened;
                 RebuildAutoLinks();
                 RenderVault();
-                Status("密码库已解锁。");
             }
             catch (Exception error) { if (!closed && stamp == serial) Status(error.Message); }
             finally { if (action != null && !action.IsDisposed) action.Enabled = true; }
@@ -380,9 +388,9 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     {
         ClearContent();
         content.BackColor = Theme.Surface;
-        brandHeader.Visible = railFooter.Visible = addAccount.Visible = footerLine.Visible = true;
+        brandHeader.Visible = addAccount.Visible = true;
         viewTitle.Text = "全部账号";
-        status.TextAlign = ContentAlignment.MiddleLeft;
+        unlockStatus = null;
         var navigation = new Panel { Bounds = new Rectangle(0, 0, RailWidth, content.Height), BackColor = Theme.Sidebar };
         content.Controls.Add(navigation);
         navigation.Controls.Add(new Panel { Bounds = new Rectangle(RailWidth - 1, 0, 1, navigation.Height), BackColor = Theme.Line });
@@ -400,6 +408,8 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             if (vault != null) { RebuildAutoLinks(); RefreshEntries(); }
         });
         NavigationButton(navigation, "设置", "settings", 217, ShowSettings);
+        navigation.Controls.Add(new Panel { Bounds = new Rectangle(14, navigation.Height - 38, RailWidth - 28, 1), BackColor = Theme.Line });
+        NavigationButton(navigation, "锁定密码库", "lock", navigation.Height - 36, () => Lock(""));
 
         int tableLeft = RailWidth + PageInset;
         accountTable = Theme.FramedPanel(new Rectangle(tableLeft, 17, WindowWidth - PageInset - tableLeft, content.Height - 32), Theme.Surface);
@@ -584,9 +594,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         accountRows.UpdateScroll();
         AlignAccountColumns();
         emptyResults.Visible = empty;
-        if (empty)
-            emptyResults.Text = terms.Length > 0 ? "没有匹配结果。试试其他关键词。" :
-                "新建账号，或在目标应用里按 Alt+C 快速保存。";
+        if (empty) emptyResults.Text = terms.Length > 0 ? "无匹配账号" : "暂无账号";
         if (empty && detailsOpen && inlineEditor == null) CloseDetails();
         else RenderDetails();
     }
@@ -605,7 +613,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         if (!string.IsNullOrEmpty(entry.AppPath))
         {
             InstalledApp bound = catalog.ByPath(entry.AppPath);
-            return bound == null ? Path.GetFileName(entry.AppPath) : bound.Name;
+            return bound == null ? Path.GetFileNameWithoutExtension(entry.AppPath) : bound.Name;
         }
         InstalledApp match;
         return autoLinks.TryGetValue(entry.Id, out match) ? match.Name : "";
@@ -686,7 +694,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
 
     private void AddApplicationDetail(VaultEntry entry, string name, int top, int width)
     {
-        string label = string.IsNullOrEmpty(entry.AppPath) ? "备注匹配应用" : "绑定应用";
+        string label = entry.MatchedByNotes || string.IsNullOrEmpty(entry.AppPath) ? "备注匹配应用" : "绑定应用";
         details.Controls.Add(Theme.Label(label, 16, top, width, 20, Theme.Small, Theme.Muted));
         var row = new SoftInputFrame
         {
@@ -805,13 +813,22 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
                 }
             }
         }
+        // A background match may have been saved while the editor was open.
+        var latest = vault.Entries.FirstOrDefault(saved => saved.Id == entry.Id);
+        if (!inlineEditor.ApplicationSelectionChanged && latest != null && latest.MatchedByNotes &&
+            latest.Notes == entry.Notes && string.IsNullOrEmpty(entry.AppPath))
+        {
+            entry.AppPath = latest.AppPath;
+            entry.AppHash = latest.AppHash;
+            entry.MatchedByNotes = true;
+        }
         vault.Save(entry);
         EndInlineEdit();
         RebuildAutoLinks();
         if (!MatchesSearch(entry, search.Text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)))
             search.Clear();
         RefreshEntries(entry.Id);
-        Status("账号已加密保存。");
+        Status("已保存");
     }
 
     private void CancelInlineEdit()
@@ -835,7 +852,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         addAccount.Enabled = true;
     }
 
-    private void Edit(VaultEntry entry, DesktopTarget target, string generated)
+    private void Edit(VaultEntry entry, DesktopTarget target, string generated, string website = null)
     {
         if (vault == null) return;
         ShowMain();
@@ -845,6 +862,13 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         {
             if (string.IsNullOrWhiteSpace(draft.Name)) draft.Name = target.Name;
             if (string.IsNullOrWhiteSpace(draft.Notes)) draft.Notes = target.Name;
+            draft.AppPath = target.Path;
+            draft.AppHash = target.Hash;
+        }
+        if (website != null)
+        {
+            draft.Origin = website;
+            if (string.IsNullOrWhiteSpace(draft.Name)) draft.Name = new Uri(website).Authority;
         }
         if (generated != null) draft.Password = generated;
         creatingEntry = entry == null;
@@ -861,6 +885,8 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         AcceptButton = inlineEditor.SaveButton;
         accountRows.Enabled = search.Enabled = clearSearch.Enabled = addAccount.Enabled = false;
         inlineEditor.SelectNextControl(null, true, true, true, false);
+        if (catalog == AppCatalog.Empty && (string.IsNullOrEmpty(draft.AppPath) || draft.MatchedByNotes))
+            LoadCatalogInBackground();
     }
 
     private void RemoveSelected()
@@ -868,7 +894,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         var entry = list == null ? null : list.SelectedItem as VaultEntry;
         if (entry == null) return;
         if (!ConfirmDialog.Ask(this, "删除账号", "删除「" + entry.Name + "」？", destructive: true) || vault == null) return;
-        try { vault.Remove(entry.Id); RebuildAutoLinks(); RefreshEntries(); Status("账号已删除。"); }
+        try { vault.Remove(entry.Id); RebuildAutoLinks(); RefreshEntries(); Status("已删除"); }
         catch (Exception error) { Status(error.Message); }
     }
 
@@ -880,92 +906,77 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
 
     private void ShowSettings()
     {
-        using (var dialog = new SettingsDialog(bridge != null, enabled =>
+        if (vault == null) return;
+        if (settingsDialog != null) { settingsDialog.Activate(); return; }
+        CancelPopup();
+        using (var dialog = new SettingsDialog(shortcut, ChangeShortcut, idleLock, vault))
         {
-            if (enabled)
-            {
-                BrowserBridge.Register(bridgePath, Application.ExecutablePath);
-                StartBridge();
-            }
-            else
-            {
-                if (bridge != null) bridge.Dispose();
-                bridge = null;
-                BrowserBridge.Unregister(bridgePath);
-            }
-            RouteShortcut(true);
-        }))
-            dialog.ShowDialog(this);
-    }
-
-    private void StartBridge()
-    {
-        if (bridge == null)
-            bridge = new BrowserBridge(request =>
-            {
-                if (closed || !IsHandleCreated) return new { error = "KeyLib未运行。" };
-                return Invoke(new Func<object>(() => HandleBrowser(request)));
-            });
-    }
-
-    private object HandleBrowser(BridgeRequest request)
-    {
-        if (closed || bridge == null || vault == null) return new { error = "请在KeyLib主窗口解锁密码库。" };
-        if (request == null || request.origin == null || request.origin != VaultFormat.WebOrigin(request.origin))
-            return new { error = "无法确认当前网站来源。" };
-        var relevant = vault.Entries.Where(entry => entry.Origin == request.origin);
-        try
-        {
-            switch (request.op)
-            {
-                case "list":
-                    return new { items = VaultEntry.QuickFillOrder(relevant).Take(200)
-                        .Select(entry => new { id = entry.Id, name = entry.Name, user = entry.User }).ToArray() };
-                case "fill":
-                    var found = relevant.FirstOrDefault(entry => entry.Id == request.id);
-                    if (found != null) return new { user = found.User, password = found.Password };
-                    break;
-                case "generate":
-                    return new { password = Passwords.Generate(request.length, request.symbols) };
-                case "save":
-                    var existing = relevant.FirstOrDefault(entry => entry.User == request.user);
-                    if (existing != null && request.id != existing.Id)
-                        return new { updateId = existing.Id };
-                    var value = existing == null ? new VaultEntry { Id = Guid.NewGuid().ToString("N"), Name = new Uri(request.origin).Host,
-                        Origin = request.origin } : existing.Copy();
-                    value.User = request.user;
-                    value.Password = request.password;
-                    vault.Save(value);
-                    RebuildAutoLinks();
-                    RefreshEntries();
-                    Status("网站账号已加密保存。");
-                    return new { saved = true };
-            }
+            dialog.SetShortcutUnavailable(!hotkeyRegistered && retryHotkeyAt != DateTime.MinValue);
+            settingsDialog = dialog;
+            try { dialog.ShowDialog(this); }
+            finally { settingsDialog = null; }
         }
-        catch (Exception error) { return new { error = error.Message }; }
-        return new { error = "找不到与此网站匹配的条目。" };
+    }
+
+    private string ChangeShortcut(Hotkey value)
+    {
+        if (value.SameAs(shortcut))
+        {
+            EnsureShortcut(true);
+            return hotkeyRegistered ? null : "该组合键已被占用，请换一个组合键。";
+        }
+        int nextId = hotkeyId == 301 ? 302 : 301;
+        if (value.NativeBinding && !Native.RegisterHotKey(Handle, nextId, value.NativeModifiers, (int)value.Key))
+            return "无法启用该组合键，可能已被系统或其他程序占用。";
+        try { value.Save(hotkeyPath); }
+        catch
+        {
+            if (value.NativeBinding) Native.UnregisterHotKey(Handle, nextId);
+            throw;
+        }
+        if (hotkeyRegistered && shortcut.NativeBinding) Native.UnregisterHotKey(Handle, hotkeyId);
+        hotkeyId = nextId;
+        shortcut = value;
+        chord = new ChordState();
+        chordTimer.Enabled = !value.NativeBinding;
+        hotkeyRegistered = true;
+        return null;
     }
 
     private async void TogglePopup()
     {
         if (popup != null) { CancelPopup(); return; }
-        IntPtr hwnd = Native.GetForegroundWindow();
+        IntPtr hwnd = Native.ForegroundRoot();
         if (hwnd == IntPtr.Zero) return;
         checkForegroundAt = DateTime.MaxValue;
-        var active = OpenPopup(hwnd);
+        string processName = DesktopTarget.ForegroundName(hwnd);
+        var active = OpenPopup(hwnd, DesktopTarget.IsNativeBrowser(processName));
         if (active == null) return;
         if (vault == null)
         {
-            active.View.Message("密码库已锁定", "请先输入主密码。", "解锁密码库", () => { CancelPopup(); ShowMain(); });
+            active.View.Message("密码库已锁定", "", "解锁", () => { CancelPopup(); ShowMain(); });
             return;
         }
 
-        string processName = DesktopTarget.ForegroundName(hwnd);
+        if (DesktopTarget.IsNativeBrowser(processName))
+        {
+            active.View.Message("正在识别网页…", "", null, null);
+            try
+            {
+                var target = await BrowserTarget.Capture(hwnd, () => IsCurrent(active));
+                if (!IsCurrent(active)) return;
+                active.Browser = target;
+                ShowBrowserAccounts(active, target);
+            }
+            catch (Exception error)
+            {
+                if (IsCurrent(active)) active.View.Message("网页识别未完成", error.Message, null, null);
+            }
+            return;
+        }
         if (DesktopTarget.IsBrowser(processName))
         {
-            active.View.Message("浏览器账号", DesktopTarget.IsExtensionBrowser(processName)
-                ? "启用 KeyLib 本机连接并加载扩展，浏览器也用 Alt+C。"
-                : "网页填写通过 Chrome 或 Edge 扩展使用。", null, null);
+            active.View.Message("不支持此浏览器", "仅支持 Chrome 和 Edge", null, null);
             return;
         }
         uint pid;
@@ -976,12 +987,26 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             return;
         }
 
+        active.Loading = true;
         active.View.Message("正在识别应用…", "", null, null);
         try
         {
-            DesktopTarget target = await Task.Run(() => DesktopTarget.Inspect(hwnd));
+            DesktopTarget target = await Task.Run(() =>
+            {
+                DesktopTarget current = DesktopTarget.Inspect(hwnd);
+                if (current != null) current.Hash = identities.Fingerprint(current);
+                return current;
+            });
             if (!IsCurrent(active)) return;
-            if (target == null) { active.View.Message("无法识别当前应用", "请返回支持的桌面窗口。", null, null); return; }
+            if (target == null) { active.View.Message("无法识别当前应用", "", null, null); return; }
+            // A first manual request can race the initial notes scan. Bound
+            // accounts never have to wait for unrelated apps to be discovered.
+            if (needsCatalog && catalog == AppCatalog.Empty && !vault.Entries.Any(entry => DetectPath(entry, target.Path)))
+            {
+                await LoadInitialCatalog();
+                if (!IsCurrent(active)) return;
+            }
+            if (!target.StillForeground()) { CancelPopup(); return; }
             ShowAccounts(active, target, MatchingEntries(target));
             if (vault.Entries.Any(entry => DetectPath(entry, target.Path))) MarkShown(target);
         }
@@ -990,9 +1015,10 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             if (IsCurrent(active))
                 active.View.Message("无法读取应用身份", "请在普通权限的桌面应用里重试。", null, null);
         }
+        finally { active.Ready.TrySetResult(true); }
     }
 
-    private PopupSession OpenPopup(IntPtr target)
+    private PopupSession OpenPopup(IntPtr target, bool browser = false)
     {
         var active = new PopupSession(target, ++popupSerial);
         popup = active;
@@ -1002,14 +1028,118 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             popup = null;
             popupInput.Stop();
         };
+        // Capture Enter/Esc immediately, including while the first accessibility
+        // query is loading, so a quick Enter cannot reach the login form.
         if (!popupInput.Start(active.View.Handle, target, active.Token))
         {
             CancelPopup();
             Status("Windows 无法为快捷窗口接管 Esc 和回车，请重试。");
             return null;
         }
-        active.View.Present(target);
+        PresentPopup(active, browser);
         return active;
+    }
+
+    private async void PresentPopup(PopupSession active, bool browser)
+    {
+        System.Drawing.Rectangle anchor = System.Drawing.Rectangle.Empty;
+        try
+        {
+            anchor = await PopupPlacement.Capture(active.TargetWindow,
+                () => !closed && popup == active && Native.ForegroundRoot() == active.TargetWindow, browser ? 1600 : 500);
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception) { /* A window without accessible inputs uses a neutral fallback. */ }
+        if (closed || popup != active || Native.ForegroundRoot() != active.TargetWindow) return;
+        // Avoid flashing a loading view for a fast cache hit.
+        if (active.Loading) await Task.WhenAny(active.Ready.Task, Task.Delay(120));
+        if (closed || popup != active || Native.ForegroundRoot() != active.TargetWindow) return;
+        active.View.Present(active.TargetWindow, anchor);
+    }
+
+    private void ShowBrowserAccounts(PopupSession active, BrowserTarget target)
+    {
+        if (!IsCurrent(active)) return;
+        var matches = vault.Entries.Where(entry => entry.Origin == target.Origin).ToList();
+        active.View.Accounts(target.Name, matches, false,
+            entry => FillBrowser(active, target, entry, null),
+            () => { CancelPopup(); Edit(null, null, null, target.Origin); },
+            () => ShowBrowserGenerator(active, target), null);
+        popupInput.ArrowSelection = matches.Count > 1;
+    }
+
+    private void ShowBrowserGenerator(PopupSession active, BrowserTarget target)
+    {
+        if (!IsCurrent(active)) return;
+        popupInput.ArrowSelection = false;
+        string generated = Passwords.Generate(24, true);
+        active.View.Generated(generated, () => ShowBrowserGenerator(active, target),
+            () => { CancelPopup(); Edit(null, null, generated, target.Origin); },
+            () => FillBrowser(active, target, null, generated), () => ShowBrowserAccounts(active, target));
+    }
+
+    private async void FillBrowser(PopupSession active, BrowserTarget target, VaultEntry entry, string generated)
+    {
+        if (!IsCurrent(active) || active.Busy) return;
+        active.Busy = true;
+        EnsureShortcut(false);
+        active.BrowserCheckRevision++;
+        active.BrowserInspectionFailures = 0;
+        popupInput.ArrowSelection = false;
+        active.View.EnableActions(false);
+        try
+        {
+            if (entry == null) await BrowserFiller.Password(target, generated, () => IsCurrent(active));
+            else await BrowserFiller.Pair(target, entry, () => IsCurrent(active));
+            if (IsCurrent(active))
+            {
+                if (entry == null) active.View.SetHint("已填写密码");
+                else { CancelPopup(); Status("已填写"); }
+            }
+        }
+        catch (Exception error)
+        {
+            if (IsCurrent(active))
+            {
+                if (error is OperationCanceledException || error is System.Windows.Automation.ElementNotAvailableException)
+                { CancelPopup(); Status("网页或输入框发生变化，已取消填写。"); }
+                else active.View.Message("填写已停止", error.Message, "返回账号", () => ShowBrowserAccounts(active, target));
+            }
+        }
+        finally
+        {
+            active.Busy = false;
+            if (IsCurrent(active)) active.View.EnableActions(true);
+        }
+    }
+
+    private async void CheckBrowserPopup()
+    {
+        var active = popup;
+        if (active == null || active.Browser == null || active.Busy || browserPopupChecking || DateTime.UtcNow < nextBrowserPopupCheck) return;
+        nextBrowserPopupCheck = DateTime.UtcNow.AddMilliseconds(350);
+        browserPopupChecking = true;
+        int revision = active.BrowserCheckRevision;
+        try
+        {
+            bool same = await Task.Run(() => active.Browser.SamePage());
+            if (popup != active || active.BrowserCheckRevision != revision) return;
+            active.BrowserInspectionFailures = 0;
+            if (!same) CancelPopup();
+        }
+        catch (Exception)
+        {
+            // A busy or rebuilding accessibility tree is not a verified page change.
+            // The fill action still requires fresh verification before sending any text.
+            if (popup == active && active.BrowserCheckRevision == revision &&
+                ++active.BrowserInspectionFailures >= 3)
+            {
+                active.Browser = null;
+                popupInput.ArrowSelection = false;
+                active.View.Message("网页识别未完成", "请在登录页重新按 " + Shortcut + "。", null, null);
+            }
+        }
+        finally { browserPopupChecking = false; }
     }
 
     private void ShowAccounts(PopupSession active, DesktopTarget target, List<VaultEntry> matches)
@@ -1044,12 +1174,14 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             shownProcesses.Remove(target.ProcessId);
             RebuildAutoLinks();
             RefreshEntries();
-            Status("应用验证已更新。返回目标应用后可继续使用 Alt+C 填写。");
+            Status("应用验证已更新");
         }
         catch (Exception error) { if (!closed && vault == opened) Status(error.Message); }
     }
 
-    private async void LoadCatalogInBackground()
+    private async void LoadCatalogInBackground() { await LoadInitialCatalog(); }
+
+    private async Task LoadInitialCatalog()
     {
         try { await RefreshCatalog(); }
         catch (Exception) { /* Manual filling and previously selected app identities remain available. */ }
@@ -1081,11 +1213,13 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     private void RebuildAutoLinks()
     {
         autoLinks.Clear();
+        needsCatalog = false;
         if (vault == null) return;
         var resolvedNotes = new Dictionary<string, InstalledApp>();
         foreach (VaultEntry entry in vault.Entries)
         {
             if (entry.DisableAppDetection || !string.IsNullOrEmpty(entry.AppPath) || string.IsNullOrWhiteSpace(entry.Notes)) continue;
+            needsCatalog = true;
             InstalledApp found;
             if (!resolvedNotes.TryGetValue(entry.Notes, out found))
             {
@@ -1111,29 +1245,37 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
 
     private List<VaultEntry> MatchingEntries(DesktopTarget target)
     {
-        var matches = new List<VaultEntry>();
-        foreach (VaultEntry entry in vault.Entries)
+        var matching = vault.Entries.Where(entry => DetectPath(entry, target.Path)).ToList();
+        var tentative = matching.Where(entry => string.IsNullOrEmpty(entry.AppPath)).ToList();
+        // A new notes-only account must not bypass an existing file-change warning.
+        if (tentative.Count > 0 && target.StillForeground() &&
+            !matching.Any(entry => !string.IsNullOrEmpty(entry.AppPath) && !target.Matches(entry)))
         {
-            if (!DetectPath(entry, target.Path)) continue;
-            if (!string.IsNullOrEmpty(entry.AppPath))
-            {
-                if (target.Matches(entry)) matches.Add(entry);
-                continue;
-            }
             string pinned;
             if (!autoFingerprints.TryGetValue(target.Path, out pinned))
+                autoFingerprints[target.Path] = pinned = target.Hash;
+            if (pinned == target.Hash)
             {
-                pinned = target.Hash;
-                autoFingerprints.Add(target.Path, pinned);
+                try
+                {
+                    if (vault.RememberMatches(target, tentative.Select(entry => entry.Id)))
+                    {
+                        RebuildAutoLinks();
+                        RefreshEntries();
+                        return vault.Entries.Where(target.Matches).ToList();
+                    }
+                }
+                catch (IOException) { Status("应用关联暂未保存，下次解锁时会重新匹配。"); }
+                catch (UnauthorizedAccessException) { Status("应用关联暂未保存，请检查密码库写入权限。"); }
+                return matching.Where(entry => string.IsNullOrEmpty(entry.AppPath) || target.Matches(entry)).ToList();
             }
-            if (pinned == target.Hash) matches.Add(entry);
         }
-        return matches;
+        return matching.Where(target.Matches).ToList();
     }
 
     private void ObserveForeground()
     {
-        IntPtr window = Native.GetForegroundWindow();
+        IntPtr window = Native.ForegroundRoot();
         if (window == observedForeground) return;
         observedForeground = window;
         checkForegroundAt = DateTime.UtcNow.AddMilliseconds(350);
@@ -1141,7 +1283,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
 
     private async void TryAutoPopup()
     {
-        if (closed || vault == null || popup != null || observedForeground == IntPtr.Zero ||
+        if (closed || vault == null || settingsDialog != null || popup != null || observedForeground == IntPtr.Zero ||
             DateTime.UtcNow < checkForegroundAt || vault.Entries.Count == 0)
             return;
         checkForegroundAt = DateTime.MaxValue;
@@ -1149,14 +1291,14 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         VaultSession opened = vault;
         try
         {
-            DesktopTarget target = await Task.Run(() => DesktopTarget.Inspect(window, false));
-            if (target == null || vault != opened || popup != null || !target.StillForeground()) return;
+            DesktopTarget target = await Task.Run(() => DesktopTarget.Inspect(window));
+            if (target == null || vault != opened || settingsDialog != null || popup != null || !target.StillForeground()) return;
             long alreadyShown;
             if (shownProcesses.TryGetValue(target.ProcessId, out alreadyShown) && alreadyShown == target.StartedTicks)
                 return;
             if (!opened.Entries.Any(entry => DetectPath(entry, target.Path))) return;
-            target.Hash = await Task.Run(() => DesktopTarget.Fingerprint(target.Path));
-            if (vault != opened || popup != null || !target.StillForeground()) return;
+            target.Hash = await Task.Run(() => identities.Fingerprint(target));
+            if (vault != opened || settingsDialog != null || popup != null || !target.StillForeground()) return;
             var matches = MatchingEntries(target);
             if (matches.Count == 0) return;
             MarkShown(target);
@@ -1176,12 +1318,13 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     {
         if (!IsCurrent(active) || active.Busy) return;
         active.Busy = true;
+        EnsureShortcut(false);
         popupInput.ArrowSelection = false;
         active.View.EnableActions(false);
         try
         {
             await DesktopFiller.Pair(target, entry, () => IsCurrent(active));
-            if (IsCurrent(active)) { CancelPopup(); Status("已填写账号。请在目标应用确认。"); }
+            if (IsCurrent(active)) { CancelPopup(); Status("已填写"); }
         }
         catch (Exception error)
         {
@@ -1203,11 +1346,12 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
             {
                 if (!IsCurrent(active) || active.Busy) return;
                 active.Busy = true;
+                EnsureShortcut(false);
                 active.View.EnableActions(false);
                 try
                 {
                     await DesktopFiller.Password(target, generated, () => IsCurrent(active));
-                    if (IsCurrent(active)) active.View.SetHint("密码已发往当前密码框。可继续保存账号。");
+                    if (IsCurrent(active)) active.View.SetHint("已填写密码");
                 }
                 catch (Exception error) { if (IsCurrent(active)) active.View.SetHint(error.Message); }
                 finally
@@ -1228,14 +1372,14 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
 
     private bool IsCurrent(PopupSession active)
     {
-        return !closed && vault != null && popup == active && Native.GetForegroundWindow() == active.TargetWindow;
+        return !closed && vault != null && popup == active && Native.ForegroundRoot() == active.TargetWindow;
     }
 
     private void ForegroundChanged(IntPtr handle, uint type, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
-        RouteShortcut(false);
+        EnsureShortcut(false);
         ObserveForeground();
-        if (popup == null || window == IntPtr.Zero || window == popup.TargetWindow ||
+        if (popup == null || window == IntPtr.Zero || Native.ForegroundRoot() == popup.TargetWindow ||
             unchecked((int)(time - popup.OpenedAt)) < 0) return;
         CancelPopup();
     }
@@ -1243,6 +1387,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
     private void CancelPopup()
     {
         PopupSession old = popup;
+
         popup = null;
         if (popupInput != null) popupInput.Stop();
         if (old != null && !old.View.IsDisposed) old.View.Close();
@@ -1255,7 +1400,9 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         if (vault != null) vault.Dispose();
         vault = null;
         autoLinks.Clear();
+        needsCatalog = false;
         appIcons.Clear();
+        identities.Clear();
         autoFingerprints.Clear();
         shownProcesses.Clear();
         foreach (Form owned in OwnedForms) owned.Close();
@@ -1274,7 +1421,12 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         if (vault != null && inlineEditor == null) FocusBackground();
     }
 
-    private void Status(string text) { status.Text = text; }
+    private void Status(string text)
+    {
+        if (unlockStatus != null) { unlockStatus.Text = text; return; }
+        status.Text = text;
+        clearStatusAt = DateTime.UtcNow.AddSeconds(6);
+    }
 
     internal static TextBox AddInput(Control parent, string label, int x, int y, int width, int max, bool mask)
     {

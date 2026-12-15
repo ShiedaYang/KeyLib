@@ -52,8 +52,8 @@ internal sealed class EntryEditor : Panel
         UpdateRevealLabel();
         MainWindow.AddAction(this, "随机生成", Width - 80, 139, 80, false,
             () => password.Text = Passwords.Generate(24, true));
-        origin = Field("网站地址（可选）", 180, Width, 512, draft.Origin);
-        Controls.Add(Theme.Label("备注（可选）", 0, 240, Width, 20, Theme.Small, Theme.Muted));
+        origin = Field("网站地址", 180, Width, 512, draft.Origin);
+        Controls.Add(Theme.Label("备注", 0, 240, Width, 20, Theme.Small, Theme.Muted));
         notes = Theme.TextField(this, new Rectangle(0, 260, Width, 48), "备注", 4000, value: draft.Notes);
         notes.Multiline = true;
         notes.AutoSize = false;
@@ -113,6 +113,7 @@ internal sealed class EntryEditor : Panel
             {
                 if (picker.ShowDialog(FindForm()) != DialogResult.OK || IsDisposed) return;
                 string hash = picker.App == null ? null : DesktopTarget.Fingerprint(picker.App.Path);
+                draft.MatchedByNotes = false;
                 draft.AppHash = hash;
                 draft.AppPath = picker.App == null ? null : picker.App.Path;
                 draft.DisableAppDetection = picker.Disabled;
@@ -125,14 +126,15 @@ internal sealed class EntryEditor : Panel
 
     private void UpdateBinding()
     {
-        if (!string.IsNullOrEmpty(draft.AppPath))
+        if (!string.IsNullOrEmpty(draft.AppPath) && (!draft.MatchedByNotes || notes.Text == draft.Notes))
         {
             InstalledApp app = catalog.ByPath(draft.AppPath);
-            binding.Text = "关联应用：" + (app == null ? Path.GetFileName(draft.AppPath) : app.Name);
+            binding.Text = (draft.MatchedByNotes ? "备注匹配：" : "关联应用：") + (app == null ? Path.GetFileNameWithoutExtension(draft.AppPath) : app.Name);
             return;
         }
         InstalledApp automatic = draft.DisableAppDetection ? null : catalog.MatchNotes(notes.Text);
-        binding.Text = automatic == null ? "应用关联可留空。可在备注中填写应用名。" : "备注匹配：" + automatic.Name;
+        binding.Text = draft.DisableAppDetection ? "不关联应用" :
+            automatic == null ? "按备注匹配" : "备注匹配：" + automatic.Name;
     }
 
     private void Save()
@@ -146,7 +148,7 @@ internal sealed class EntryEditor : Panel
             candidate.Origin = VaultFormat.WebOrigin(origin.Text.Trim());
             if (origin.Text.Trim().Length != 0 && candidate.Origin.Length == 0)
                 throw new InvalidDataException("请输入以 https:// 开头的网站地址。");
-            candidate.Notes = notes.Text;
+            candidate.SetNotes(notes.Text);
             candidate.Validate();
             save(candidate);
         }

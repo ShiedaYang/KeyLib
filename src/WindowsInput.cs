@@ -1,13 +1,27 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
+using System.Threading.Tasks;
 internal sealed class EditFields
 {
     internal AutomationElement Username;
     internal AutomationElement Password;
     internal int Count;
+
+    internal static Task<EditFields> Capture(IntPtr target, Func<bool> active)
+    {
+        return InputDiscovery.Wait(() =>
+        {
+            var fields = Find(target);
+            if (fields.Username == null || fields.Password == null)
+                throw new InvalidOperationException("无法唯一确认用户名框和密码框，请先点选用户名框。");
+            return fields;
+        }, fields => InputDiscovery.Identity(fields.Username) + "/" + InputDiscovery.Identity(fields.Password),
+            fields => 250, active);
+    }
 
     internal static EditFields Find(IntPtr target)
     {
@@ -52,6 +66,16 @@ internal static class Native
     [DllImport("user32.dll")]
     internal static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    internal static IntPtr ForegroundRoot()
+    {
+        IntPtr window = GetForegroundWindow();
+        IntPtr root = window == IntPtr.Zero ? IntPtr.Zero : GetAncestor(window, 2); // GA_ROOT
+        return root == IntPtr.Zero ? window : root;
+    }
+
+    [DllImport("user32.dll")]
     internal static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")]
     internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -64,6 +88,11 @@ internal static class Native
     private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    internal static bool IsDown(Keys key)
+    {
+        return GetAsyncKeyState((int)key) < 0 || (key == Keys.LWin && GetAsyncKeyState((int)Keys.RWin) < 0);
+    }
 
     internal static bool TypeIntoForeground(IntPtr target, string text)
     {
@@ -87,7 +116,7 @@ internal static class Native
 
     private static bool CanSendTo(IntPtr target)
     {
-        return GetForegroundWindow() == target && GetAsyncKeyState(0x10) >= 0 &&
+        return ForegroundRoot() == target && GetAsyncKeyState(0x10) >= 0 &&
             GetAsyncKeyState(0x11) >= 0 && GetAsyncKeyState(0x12) >= 0;
     }
 

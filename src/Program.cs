@@ -7,16 +7,13 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        if (args.Length > 0 && args[0] == BrowserBridge.ExtensionOrigin)
-        {
-            BrowserBridge.RunNativeHost();
-            return;
-        }
         if (args.Length == 2 && args[0] == "--core-test")
         {
             CoreTest.Run(args[1]);
             return;
         }
+
+        if (args.Length != 0 && !(args.Length == 2 && args[0] == "--test-ui")) return;
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -25,7 +22,8 @@ internal static class Program
         string legacy = Path.Combine(appData, "SoftVault");
         if (!File.Exists(Path.Combine(directory, "vault.softvault")) && File.Exists(Path.Combine(legacy, "vault.softvault")))
             directory = legacy;
-        if (args.Length == 2 && args[0] == "--test-ui") directory = Path.GetFullPath(args[1]);
+        bool testMode = args.Length == 2 && args[0] == "--test-ui";
+        if (testMode) directory = Path.GetFullPath(args[1]);
         try
         {
             Directory.CreateDirectory(directory);
@@ -37,8 +35,10 @@ internal static class Program
                 return;
             }
             using (lease)
-            using (var main = new MainWindow(directory))
-                Application.Run(main);
+            {
+                LegacyBrowserCleanup.Remove(directory);
+                using (var main = new MainWindow(directory)) Application.Run(main);
+            }
         }
         catch (Exception error)
         {

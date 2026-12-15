@@ -23,5 +23,4 @@ if ($LASTEXITCODE -ne 0) { throw "Compilation failed ($LASTEXITCODE)." }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third-party\libsodium.dll') -Destination $Destination -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'third-party\libsodium-LICENSE.txt') -Destination $Destination -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md'), (Join-Path $PSScriptRoot 'LICENSE') -Destination $Destination -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'extension') -Destination $Destination -Recurse -Force
 Write-Output $output

@@ -56,7 +56,7 @@ internal sealed class AppPicker : VaultDialog
         }
         finally { apps.EndUpdate(); }
         appRows.UpdateScroll();
-        status.Text = apps.Items.Count == 0 ? "没有找到匹配的应用。" : apps.Items.Count + " 个应用";
+        status.Text = apps.Items.Count == 0 ? "无匹配应用" : apps.Items.Count + " 个应用";
         link.Enabled = apps.SelectedIndex >= 0;
     }
 

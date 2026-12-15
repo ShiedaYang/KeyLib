@@ -15,7 +15,7 @@ internal sealed class DesktopTarget
     internal string Name;
     internal long StartedTicks;
 
-    internal static bool IsExtensionBrowser(string fileName)
+    internal static bool IsNativeBrowser(string fileName)
     {
         return string.Equals(fileName, "chrome.exe", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(fileName, "msedge.exe", StringComparison.OrdinalIgnoreCase);
@@ -43,7 +43,7 @@ internal sealed class DesktopTarget
         catch (Win32Exception) { return ""; }
     }
 
-    internal static DesktopTarget Inspect(IntPtr window, bool includeHash = true)
+    internal static DesktopTarget Inspect(IntPtr window)
     {
         uint id;
         Native.GetWindowThreadProcessId(window, out id);
@@ -55,14 +55,25 @@ internal sealed class DesktopTarget
             string name = process.MainModule.FileVersionInfo.ProductName;
             if (string.IsNullOrWhiteSpace(name)) name = System.IO.Path.GetFileNameWithoutExtension(path);
             return new DesktopTarget { Window = window, ProcessId = id, Path = path, StartedTicks = process.StartTime.Ticks,
-                Name = name.Length > 120 ? name.Substring(0, 120) : name, Hash = includeHash ? Fingerprint(path) : null };
+                Name = name.Length > 120 ? name.Substring(0, 120) : name };
         }
+    }
+
+    internal static FileStream OpenExecutable(string path)
+    {
+        // Avoid thousands of small reads on large Electron executables.
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, FileOptions.SequentialScan);
     }
 
     internal static string Fingerprint(string path)
     {
+        using (var input = OpenExecutable(path))
+            return Fingerprint(input);
+    }
+
+    internal static string Fingerprint(Stream input)
+    {
         using (var sha = SHA256.Create())
-        using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             return BitConverter.ToString(sha.ComputeHash(input)).Replace("-", "");
     }
 
@@ -70,7 +81,15 @@ internal sealed class DesktopTarget
     {
         uint id;
         Native.GetWindowThreadProcessId(Window, out id);
-        return id == ProcessId && Native.GetForegroundWindow() == Window;
+        if (id != ProcessId || Native.ForegroundRoot() != Window) return false;
+        try
+        {
+            using (var process = Process.GetProcessById((int)id))
+                return process.StartTime.Ticks == StartedTicks;
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (Win32Exception) { return false; }
     }
 
     internal bool Matches(VaultEntry entry)
@@ -85,7 +104,7 @@ internal static class DesktopFiller
     internal static async Task Pair(DesktopTarget target, VaultEntry entry, Func<bool> active)
     {
         Guard(target, active);
-        var fields = await Task.Run(() => EditFields.Find(target.Window));
+        var fields = await EditFields.Capture(target.Window, () => active() && target.StillForeground());
         Guard(target, active);
         if (fields.Username == null || fields.Password == null)
             throw new InvalidOperationException("无法唯一确认用户名框和密码框。");
