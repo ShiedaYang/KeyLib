@@ -178,32 +178,32 @@ internal sealed class BrowserFields
 {
     internal AutomationElement User;
     internal AutomationElement Password;
-    private static readonly string[] Excluded = { "captcha", "one-time", "one time", "otp", "verification", "验证码", "校验码", "动态码", "搜索", "search", "first name", "last name", "姓名" };
     private static readonly string[] UsernameHints = { "username", "user name", "email", "e-mail", "account", "login", "identifier", "用户名", "帐号", "账号", "邮箱", "电子邮件" };
 
-    internal static Task<BrowserFields> Capture(BrowserTarget target, bool passwordOnly, Func<bool> active)
+    internal static Task<BrowserFields> Capture(BrowserTarget target, FillMode mode, Func<bool> active)
     {
-        return InputDiscovery.Wait(() => Find(target, passwordOnly),
+        return InputDiscovery.Wait(() => Find(target, mode, AutomationElement.FocusedElement),
             fields => InputDiscovery.Identity(fields.User) + "/" + InputDiscovery.Identity(fields.Password),
-            fields => passwordOnly || (fields.User != null && fields.Password != null) ? 250 : 750,
+            fields => mode != FillMode.Both || (fields.User != null && fields.Password != null) ? 250 : 750,
             () => active() && target.StillForeground());
     }
 
-    internal static BrowserFields Find(BrowserTarget target, bool passwordOnly = false)
+    internal static BrowserFields Find(BrowserTarget target, FillMode mode, AutomationElement focused)
     {
         var edits = target.Document.FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
         var plain = new List<AutomationElement>();
         var passwords = new List<AutomationElement>();
-        AutomationElement focused = AutomationElement.FocusedElement;
         foreach (AutomationElement element in edits)
         {
             var info = element.Current;
+            bool isPassword = info.IsPassword;
+            if ((mode == FillMode.Username && isPassword) || (mode == FillMode.Password && !isPassword)) continue;
             if (!BrowserTarget.Visible(element) || !info.IsKeyboardFocusable || !BrowserTarget.InTopDocument(element, target.Document)) continue;
             object pattern;
             if (element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && ((ValuePattern)pattern).Current.IsReadOnly) continue;
-            if (info.IsPassword) passwords.Add(element);
-            else if (!Excluded.Any(word => Description(element).IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0)) plain.Add(element);
+            if (isPassword) passwords.Add(element);
+            else if (InputDiscovery.IsUsernameCandidate(element)) plain.Add(element);
         }
         var result = new BrowserFields();
         if (passwords.Count == 1) result.Password = passwords[0];
@@ -212,17 +212,23 @@ internal sealed class BrowserFields
             result.Password = passwords.FirstOrDefault(element => focused != null && Automation.Compare(element, focused));
             if (result.Password == null) throw new InvalidOperationException("网页里有多个密码框，请先点选要填写的密码框。");
         }
-        if (passwordOnly)
+        if (mode == FillMode.Password)
         {
             if (result.Password == null) throw new InvalidOperationException("请先点选网页中的密码框。");
             return result;
         }
-        var named = plain.Where(element => UsernameHints.Any(word => Description(element).IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0)).ToList();
+        var named = plain.Where(element =>
+        {
+            string description = InputDiscovery.Description(element);
+            return UsernameHints.Any(word => description.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0);
+        }).ToList();
         var selected = plain.FirstOrDefault(element => focused != null && Automation.Compare(element, focused));
-        if (named.Count == 1) result.User = named[0];
+        if (mode == FillMode.Username && selected != null) result.User = selected;
+        else if (named.Count == 1) result.User = named[0];
         else if (selected != null) result.User = selected;
         else if (plain.Count == 1 && result.Password != null) result.User = plain[0];
         else if (plain.Count > 0) throw new InvalidOperationException("无法唯一确认用户名框，请先点选用户名框。");
+        if (mode == FillMode.Username && result.User == null) throw new InvalidOperationException("请先点选网页中的账号框。");
         if (result.User == null && result.Password == null) throw new InvalidOperationException("没有找到可确认的登录输入框。");
         return result;
     }
@@ -245,41 +251,32 @@ internal sealed class BrowserFields
             throw new InvalidOperationException("密码框已变化，请重新唤出快捷小窗填写。");
         return matches[0];
     }
-
-    private static string Description(AutomationElement element)
-    {
-        var info = element.Current;
-        return (info.Name ?? "") + " " + (info.AutomationId ?? "") + " " + (info.HelpText ?? "");
-    }
 }
 
 internal static class BrowserFiller
 {
-    internal static async Task Pair(BrowserTarget target, VaultEntry entry, Func<bool> active)
+    internal static async Task Fill(BrowserTarget target, FillRequest request, Func<bool> active)
     {
         await Guard(target, active);
-        var fields = await BrowserFields.Capture(target, false, active);
+        var fields = await BrowserFields.Capture(target, request.Mode, active);
+        if (request.Mode == FillMode.Password)
+        {
+            await Write(target, fields.Password, request.Password, true, active);
+            return;
+        }
         string passwordId = fields.Password == null ? null : await Task.Run(() => fields.Password.Current.AutomationId);
         if (fields.User != null)
         {
-            await Write(target, fields.User, entry.User, false, active);
-            if (!await WaitForUserValue(target, fields.User, entry.User, active))
-                throw new InvalidOperationException("用户名没有完整填入，已停止填写密码。");
+            await Write(target, fields.User, request.Username, false, active);
+            if (!await WaitForUserValue(target, fields.User, request.Username, active))
+                throw new InvalidOperationException(fields.Password == null ? "用户名没有完整填入。" : "用户名没有完整填入，已停止填写密码。");
         }
-        if (fields.Password != null)
+        if (request.Mode == FillMode.Both && fields.Password != null)
         {
             await Guard(target, active);
             var password = await Task.Run(() => BrowserFields.RefreshPassword(target, fields.Password, passwordId));
-            await Write(target, password, entry.Password, true, active);
+            await Write(target, password, request.Password, true, active);
         }
-    }
-
-    internal static async Task Password(BrowserTarget target, string password, Func<bool> active)
-    {
-        await Guard(target, active);
-        var fields = await BrowserFields.Capture(target, true, active);
-        if (fields.Password == null) throw new InvalidOperationException("请先点选网页中的密码框。");
-        await Write(target, fields.Password, password, true, active);
     }
 
     private static async Task Write(BrowserTarget target, AutomationElement field, string value, bool password, Func<bool> active)

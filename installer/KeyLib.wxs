@@ -10,10 +10,15 @@
     <Icon Id="KeyLib.ico" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="KeyLib.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/ShiedaYang/KeyLib" />
-    <Property Id="INSTALLFOLDER" Secure="yes">
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\KeyLib\Installer"
                       Name="InstallFolder" Type="raw" Win64="yes" />
     </Property>
+    <!-- Restore the last path only when neither the wizard nor the command line supplied one. -->
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" After="AppSearch" Sequence="both">
+      PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER
+    </SetProperty>
     <Property Id="NETFRAMEWORK48">
       <RegistrySearch Id="NetRelease" Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"
                       Name="Release" Type="raw" Win64="yes" />
@@ -69,7 +74,8 @@
       <ComponentRef Id="Docs" />
       <ComponentRef Id="StartMenu" />
     </Feature>
-    <UIRef Id="WixUI_Minimal" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <UIRef Id="WixUI_InstallDir" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.Work)\License.rtf" />
     <WixVariable Id="WixUIDialogBmp" Value="$(var.Work)\Dialog.bmp" />
     <WixVariable Id="WixUIBannerBmp" Value="$(var.Work)\Banner.bmp" />

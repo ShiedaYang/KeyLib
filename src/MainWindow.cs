@@ -1062,7 +1062,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         if (!IsCurrent(active)) return;
         var matches = vault.Entries.Where(entry => entry.Origin == target.Origin).ToList();
         active.View.Accounts(target.Name, matches, false,
-            entry => FillBrowser(active, target, entry, null),
+            request => FillBrowser(active, target, request),
             () => { CancelPopup(); Edit(null, null, null, target.Origin); },
             () => ShowBrowserGenerator(active, target), null);
         popupInput.ArrowSelection = matches.Count > 1;
@@ -1075,10 +1075,10 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         string generated = Passwords.Generate(24, true);
         active.View.Generated(generated, () => ShowBrowserGenerator(active, target),
             () => { CancelPopup(); Edit(null, null, generated, target.Origin); },
-            () => FillBrowser(active, target, null, generated), () => ShowBrowserAccounts(active, target));
+            () => FillBrowser(active, target, FillRequest.PasswordOnly(generated), true), () => ShowBrowserAccounts(active, target));
     }
 
-    private async void FillBrowser(PopupSession active, BrowserTarget target, VaultEntry entry, string generated)
+    private async void FillBrowser(PopupSession active, BrowserTarget target, FillRequest request, bool generated = false)
     {
         if (!IsCurrent(active) || active.Busy) return;
         active.Busy = true;
@@ -1089,11 +1089,10 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         active.View.EnableActions(false);
         try
         {
-            if (entry == null) await BrowserFiller.Password(target, generated, () => IsCurrent(active));
-            else await BrowserFiller.Pair(target, entry, () => IsCurrent(active));
+            await BrowserFiller.Fill(target, request, () => IsCurrent(active));
             if (IsCurrent(active))
             {
-                if (entry == null) active.View.SetHint("已填写密码");
+                if (generated) active.View.SetHint("已填写密码");
                 else { CancelPopup(); Status("已填写"); }
             }
         }
@@ -1147,7 +1146,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         bool changed = matches.Count == 0 && vault.Entries.Any(entry => DetectPath(entry, target.Path));
         InstalledApp known = catalog.ByPath(target.Path);
         active.View.Accounts(known == null ? target.Name : known.Name, matches, changed,
-            entry => FillPair(active, target, entry),
+            request => FillDesktop(active, target, request),
             () => { CancelPopup(); Edit(null, target, null); }, () => ShowPopupGenerator(active, target),
             () => VerifyApplication(target));
         popupInput.ArrowSelection = matches.Count > 1;
@@ -1314,7 +1313,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         shownProcesses[target.ProcessId] = target.StartedTicks;
     }
 
-    private async void FillPair(PopupSession active, DesktopTarget target, VaultEntry entry)
+    private async void FillDesktop(PopupSession active, DesktopTarget target, FillRequest request)
     {
         if (!IsCurrent(active) || active.Busy) return;
         active.Busy = true;
@@ -1323,7 +1322,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
         active.View.EnableActions(false);
         try
         {
-            await DesktopFiller.Pair(target, entry, () => IsCurrent(active));
+            await DesktopFiller.Fill(target, request, () => IsCurrent(active));
             if (IsCurrent(active)) { CancelPopup(); Status("已填写"); }
         }
         catch (Exception error)
@@ -1350,7 +1349,7 @@ internal sealed class MainWindow : SoftWindow, IMessageFilter
                 active.View.EnableActions(false);
                 try
                 {
-                    await DesktopFiller.Password(target, generated, () => IsCurrent(active));
+                    await DesktopFiller.Fill(target, FillRequest.PasswordOnly(generated), () => IsCurrent(active));
                     if (IsCurrent(active)) active.View.SetHint("已填写密码");
                 }
                 catch (Exception error) { if (IsCurrent(active)) active.View.SetHint(error.Message); }

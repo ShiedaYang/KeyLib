@@ -101,8 +101,13 @@ internal sealed class DesktopTarget
 
 internal static class DesktopFiller
 {
-    internal static async Task Pair(DesktopTarget target, VaultEntry entry, Func<bool> active)
+    internal static async Task Fill(DesktopTarget target, FillRequest request, Func<bool> active)
     {
+        if (request.Mode != FillMode.Both)
+        {
+            await Single(target, request, active);
+            return;
+        }
         Guard(target, active);
         var fields = await EditFields.Capture(target.Window, () => active() && target.StillForeground());
         Guard(target, active);
@@ -127,7 +132,7 @@ internal static class DesktopFiller
         }
 
         if (!await MatchFocus(target, 1, active) ||
-            !Native.TypeIntoForeground(target.Window, entry.User))
+            !Native.TypeIntoForeground(target.Window, request.Username))
             throw new InvalidOperationException("未能填写用户名，请确认输入框焦点。");
 
         await Task.Delay(120);
@@ -138,7 +143,7 @@ internal static class DesktopFiller
             if (FocusedField(fresh) != 1) return false;
             object value;
             return !fresh.Username.TryGetCurrentPattern(ValuePattern.Pattern, out value) ||
-                ((ValuePattern)value).Current.Value == entry.User;
+                ((ValuePattern)value).Current.Value == request.Username;
         });
         Guard(target, active);
         if (!ready || !Native.TabInForeground(target.Window, false))
@@ -146,27 +151,41 @@ internal static class DesktopFiller
 
         await Task.Delay(125);
         if (!await MatchFocus(target, 2, active) ||
-            !Native.TypeIntoForeground(target.Window, entry.Password))
+            !Native.TypeIntoForeground(target.Window, request.Password))
             throw new InvalidOperationException("未能确认密码框焦点，已停止填写。");
     }
 
-    internal static async Task Password(DesktopTarget target, string value, Func<bool> active)
+    private static async Task Single(DesktopTarget target, FillRequest request, Func<bool> active)
     {
         Guard(target, active);
+        bool password = request.Mode == FillMode.Password;
+        string value = password ? request.Password : request.Username;
         bool verified = await Task.Run(() =>
         {
             var root = AutomationElement.FromHandle(target.Window);
             var focused = AutomationElement.FocusedElement;
-            if (root == null || focused == null || !focused.Current.IsPassword ||
-                !focused.Current.IsEnabled || focused.Current.IsOffscreen)
-                return false;
-            for (var element = focused; element != null; element = TreeWalker.RawViewWalker.GetParent(element))
-                if (Automation.Compare(element, root)) return true;
-            return false;
+            if (!IsSingleField(root, focused, password)) return false;
+            var current = AutomationElement.FocusedElement;
+            return current != null && Automation.Compare(focused, current) && current.Current.IsPassword == password;
         });
         Guard(target, active);
         if (!verified || !Native.TypeIntoForeground(target.Window, value))
-            throw new InvalidOperationException("请先点选目标应用里的密码框，再生成并填写。");
+            throw new InvalidOperationException(password ? "请先点选应用里的密码框。" : "请先点选应用里的账号框。");
+    }
+
+    internal static bool IsSingleField(AutomationElement root, AutomationElement field, bool password)
+    {
+        if (root == null || field == null) return false;
+        var info = field.Current;
+        if (info.IsPassword != password || !info.IsEnabled || info.IsOffscreen) return false;
+        if (!password && (info.ControlType != ControlType.Edit || !InputDiscovery.IsUsernameCandidate(field)))
+            return false;
+        object pattern;
+        if (field.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) && ((ValuePattern)pattern).Current.IsReadOnly)
+            return false;
+        for (var element = field; element != null; element = TreeWalker.RawViewWalker.GetParent(element))
+            if (Automation.Compare(element, root)) return true;
+        return false;
     }
 
     private static async Task<bool> MatchFocus(DesktopTarget target, int expected, Func<bool> active)

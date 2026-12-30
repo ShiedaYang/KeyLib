@@ -58,6 +58,8 @@ internal static class CoreTest
                 File.AppendAllText(report, "PASS idle lock settings, master password rotation, failure rollback and old backups\r\n");
                 VerifyHotkeys(dir);
                 File.AppendAllText(report, "PASS single-key and multi-key shortcuts, persistence and invalid settings fallback\r\n");
+                VerifyFillModes();
+                File.AppendAllText(report, "PASS quick fill modes and empty username protection\r\n");
                 VerifyInputDiscovery();
                 File.AppendAllText(report, "PASS cold field discovery, cancellation and input-anchored popup geometry\r\n");
                 VerifyBrowserBinding();
@@ -290,6 +292,25 @@ internal static class CoreTest
         Assert(Hotkey.Load(path).Display == "Alt+C", "invalid persisted shortcut falls back safely");
         File.WriteAllText(path, new string('X', 4097));
         Assert(Hotkey.Load(path).Display == "Alt+C", "oversized shortcut settings are rejected");
+    }
+
+    private static void VerifyFillModes()
+    {
+        var entry = new VaultEntry { User = "DemoUser", Password = "DemoPassword" };
+        var both = FillRequest.FromEntry(entry, FillMode.Both);
+        var user = FillRequest.FromEntry(entry, FillMode.Username);
+        var password = FillRequest.FromEntry(entry, FillMode.Password);
+        Assert(both.Username == entry.User && both.Password == entry.Password, "pair passes both fields");
+        Assert(user.Username == entry.User && user.Password == null, "username only omits password");
+        Assert(password.Username == null && password.Password == entry.Password, "password only omits username");
+        Assert(FillRequest.PasswordOnly("demo").Mode == FillMode.Password, "generator only targets passwords");
+
+        entry.User = "";
+        Assert(FillRequest.FromEntry(entry, FillMode.Password).Password == entry.Password, "password without username");
+        bool rejected = false;
+        try { FillRequest.FromEntry(entry, FillMode.Username); }
+        catch (InvalidOperationException) { rejected = true; }
+        Assert(rejected, "missing username cannot clear a field or fall back to password");
     }
 
     private static void VerifyInputDiscovery()

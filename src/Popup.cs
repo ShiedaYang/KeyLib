@@ -29,6 +29,7 @@ internal sealed class AccountPopup : SoftWindow
     private readonly Panel line;
     private Action confirm;
     private readonly List<SoftButton> fillButtons = new List<SoftButton>();
+    private FillMode mode = FillMode.Both;
     private int selection;
     private int visibleRows;
     private int firstRow;
@@ -94,12 +95,13 @@ internal sealed class AccountPopup : SoftWindow
     }
 
     internal void Accounts(string application, List<VaultEntry> accounts, bool changed,
-        Action<VaultEntry> fill, Action save, Action generate, Action verify)
+        Action<FillRequest> fill, Action save, Action generate, Action verify)
     {
         var ordered = new List<VaultEntry>(VaultEntry.QuickFillOrder(accounts));
         int rows = Math.Min(4, Math.Max(ordered.Count, 1));
         bool needsVerification = ordered.Count == 0 && changed;
-        Reset(application, rows * 50 + (needsVerification ? 92 : 47));
+        int listTop = ordered.Count == 0 ? 0 : 44;
+        Reset(application, listTop + rows * 50 + (needsVerification ? 92 : 47));
         if (ordered.Count == 0)
         {
             var empty = Theme.Label(needsVerification ? "应用文件已更改，请重新确认。" : "暂无匹配账号",
@@ -108,9 +110,13 @@ internal sealed class AccountPopup : SoftWindow
         }
         else
         {
+            Action<int> submit = index =>
+            {
+                if (fillButtons[index].Enabled) fill(FillRequest.FromEntry(ordered[index], mode));
+            };
             visibleRows = rows;
             int rowWidth = body.Width - (ordered.Count > visibleRows ? 13 : 0);
-            var list = new Panel { Bounds = new Rectangle(0, 0, rowWidth, rows * 50) };
+            var list = new Panel { Bounds = new Rectangle(0, listTop, rowWidth, rows * 50) };
             body.Controls.Add(list);
             for (int index = 0; index < ordered.Count; index++)
             {
@@ -123,9 +129,8 @@ internal sealed class AccountPopup : SoftWindow
                 var user = Theme.Label(entry.User, 9, 24, rowWidth - 110, 18, Theme.Small, Theme.Muted);
                 user.AutoEllipsis = true;
                 row.Controls.Add(user);
-                var button = AddButton("填写", rowWidth - 86, 6, 78, true, () => fill(entry), row);
-                button.AccessibleName = "填写 " + entry.Name;
-                fillButtons.Add(button);
+                int rowIndex = index;
+                fillButtons.Add(AddButton("填写", rowWidth - 86, 6, 78, true, () => submit(rowIndex), row));
             }
             if (ordered.Count > visibleRows)
             {
@@ -134,15 +139,16 @@ internal sealed class AccountPopup : SoftWindow
                     ShowRows(first);
                     int inView = Math.Max(first, Math.Min(first + visibleRows - 1, selection));
                     if (inView != selection) SelectAccount(inView);
-                }) { Bounds = new Rectangle(rowWidth, 0, 13, rows * 50) };
+                }) { Bounds = new Rectangle(rowWidth, listTop, 13, rows * 50) };
                 body.Controls.Add(scrollBar);
             }
+            AddFillModes(ordered);
             ShowRows(0);
             SelectAccount(0);
             // Keep the target field focused, so Enter must call the action directly.
-            confirm = () => fill(ordered[selection]);
+            confirm = () => submit(selection);
         }
-        int actionTop = rows * 50 + 5;
+        int actionTop = listTop + rows * 50 + 5;
         if (needsVerification)
         {
             AddButton("确认应用", 0, actionTop, body.Width, true, verify);
@@ -150,6 +156,31 @@ internal sealed class AccountPopup : SoftWindow
         }
         AddButton("快速保存", 0, actionTop, 165, false, save);
         AddButton("随机密码", 177, actionTop, 165, false, generate);
+    }
+
+    private void AddFillModes(List<VaultEntry> entries)
+    {
+        SoftButton both = null, username = null, password = null;
+        Action<FillMode> select = value =>
+        {
+            mode = value;
+            both.Current = mode == FillMode.Both;
+            username.Current = mode == FillMode.Username;
+            password.Current = mode == FillMode.Password;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                SoftButton button = fillButtons[i];
+                bool missing = username.Current && string.IsNullOrWhiteSpace(entries[i].User);
+                button.Enabled = !missing;
+                button.Text = missing ? "无用户名" : "填写";
+                button.AccessibleName = missing ? button.Text :
+                    entries[i].Name + " " + (username.Current ? username.Text : password.Current ? password.Text : both.Text);
+            }
+        };
+        both = AddButton("账号和密码", 0, 0, 112, false, () => select(FillMode.Both));
+        username = AddButton("仅填账号", 117, 0, 111, false, () => select(FillMode.Username));
+        password = AddButton("仅填密码", 233, 0, 111, false, () => select(FillMode.Password));
+        select(mode);
     }
 
     internal void Tools(Action save, Action generate)

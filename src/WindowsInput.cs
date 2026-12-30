@@ -5,6 +5,42 @@ using System.Windows.Forms;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
 using System.Threading.Tasks;
+
+internal enum FillMode { Both, Username, Password }
+
+// Only pass the requested values to the target application.
+internal sealed class FillRequest
+{
+    internal readonly FillMode Mode;
+    internal readonly string Username;
+    internal readonly string Password;
+
+    private FillRequest(FillMode mode, string username, string password)
+    {
+        Mode = mode;
+        Username = username;
+        Password = password;
+    }
+
+    internal static FillRequest FromEntry(VaultEntry entry, FillMode mode)
+    {
+        switch (mode)
+        {
+            case FillMode.Both: return new FillRequest(mode, entry.User, entry.Password);
+            case FillMode.Username:
+                if (string.IsNullOrWhiteSpace(entry.User)) throw new InvalidOperationException("没有保存用户名。");
+                return new FillRequest(mode, entry.User, null);
+            case FillMode.Password: return PasswordOnly(entry.Password);
+            default: throw new ArgumentOutOfRangeException("mode");
+        }
+    }
+
+    internal static FillRequest PasswordOnly(string password)
+    {
+        return new FillRequest(FillMode.Password, null, password);
+    }
+}
+
 internal sealed class EditFields
 {
     internal AutomationElement Username;

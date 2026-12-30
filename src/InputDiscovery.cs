@@ -10,6 +10,20 @@ using System.Windows.Automation;
 // Never turn a partial first snapshot into a decision to type into a field.
 internal static class InputDiscovery
 {
+    private static readonly string[] Excluded = { "captcha", "one-time", "one time", "otp", "verification", "验证码", "校验码", "动态码", "搜索", "search", "first name", "last name", "姓名" };
+
+    internal static string Description(AutomationElement element)
+    {
+        var info = element.Current;
+        return (info.Name ?? "") + " " + (info.AutomationId ?? "") + " " + (info.HelpText ?? "");
+    }
+
+    internal static bool IsUsernameCandidate(AutomationElement element)
+    {
+        string description = Description(element);
+        return !Excluded.Any(word => description.IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0);
+    }
+
     internal static async Task<T> Wait<T>(Func<T> read, Func<T, string> identity,
         Func<T, int> settleMilliseconds, Func<bool> active)
     {
